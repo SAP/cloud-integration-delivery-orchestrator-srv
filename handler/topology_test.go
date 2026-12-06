@@ -176,6 +176,38 @@ func TestTopologyAPI_InvalidAndJSON(t *testing.T) {
 	}
 }
 
+func TestTopologyAPI_UnknownFieldWithSpaces(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{"YAML", "application/yaml", handlerTopoYAML + "unknown key: true\n"},
+		{"JSON", "application/json", `{"schemaVersion":1,"kind":"DeliveryTopology","name":"h-json","transportMode":"DIRECT","stages":[{"name":"src","members":{"tenants":["h-src"]}}],"unknown key":true}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, _ := newTopologyRouter(t)
+			w := call(r, "POST", "/api/v1/deliveryTopology", c.contentType, c.body, allScopes)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "UNKNOWN_FIELD") || !strings.Contains(w.Body.String(), "unknown key") {
+				t.Fatalf("unknown field must not block apply: %d %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestTopologyAPI_SourceExcludeRejected(t *testing.T) {
+	for _, exclude := range []string{"[h-prod]", "[]"} {
+		t.Run(exclude, func(t *testing.T) {
+			r, _ := newTopologyRouter(t)
+			body := strings.Replace(handlerTopoYAML, "members: {tenants: [h-src]}", "members: {tenants: [h-src], exclude: "+exclude+"}", 1)
+			w := call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", body, allScopes)
+			if w.Code != 400 || !strings.Contains(w.Body.String(), "SOURCE_MEMBERS") {
+				t.Fatalf("source exclude must block apply: %d %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestLabelsAPI_ScopesAndUpsertIgnoresLabels(t *testing.T) {
 	r, database := newTopologyRouter(t)
 	var tn db.CpiTenant
@@ -226,6 +258,36 @@ func TestLabelsAPI_ScopesAndUpsertIgnoresLabels(t *testing.T) {
 	database.First(&after, tn.ID)
 	if len(after.Labels) != 0 {
 		t.Fatalf("labels not cleared: %v", after.Labels)
+	}
+}
+
+func TestLabelsAPI_ExecutionChanges(t *testing.T) {
+	r, database := newTopologyRouter(t)
+	if w := call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, allScopes); w.Code != 200 {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var tenant db.CpiTenant
+	database.Where("name = ?", "h-prod").First(&tenant)
+	path := "/api/v1/cpiTenant/" + itoa(tenant.ID) + "/labels"
+	for _, req := range []struct{ method, path string }{{"POST", path + "/plan"}, {"PUT", path}} {
+		w := call(r, req.method, req.path, "application/json", `{"labels":{}}`, allScopes)
+		var body struct {
+			Data service.LabelPlanResult `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 200 {
+			t.Fatalf("%s: %d %s (%v)", req.method, w.Code, w.Body.String(), err)
+		}
+		if len(body.Data.ExecutionChanges) != 1 || body.Data.ExecutionChanges[0].Stage != "prod" ||
+			body.Data.ExecutionChanges[0].Kind != "MEMBERS_REMOVED" || body.Data.ExecutionChanges[0].Tenants[0] != "h-prod" || body.Data.RequiresConfirm {
+			t.Fatalf("bad member delta response: %s", w.Body.String())
+		}
+		if req.method == "POST" {
+			var unchanged db.CpiTenant
+			database.First(&unchanged, tenant.ID)
+			if unchanged.Labels["tier"] != "hprod" {
+				t.Fatal("plan modified labels")
+			}
+		}
 	}
 }
 

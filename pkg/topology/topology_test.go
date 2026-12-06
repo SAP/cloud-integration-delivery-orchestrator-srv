@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,6 +114,8 @@ func TestValidate(t *testing.T) {
 		{"two sources (I2)", func(d *Definition) { d.Stages[1].Upstream = "" }, ErrSourceCount},
 		{"no source (I2)", func(d *Definition) { d.Stages[0].Upstream = "end" }, ErrSourceCount},
 		{"source with selector (I2)", func(d *Definition) { d.Stages[0].Members.Selector = map[string]string{"a": "b"} }, ErrSourceMembers},
+		{"source with exclude (I2)", func(d *Definition) { d.Stages[0].Members.Exclude = []string{"test-a"} }, ErrSourceMembers},
+		{"source with empty exclude (I2)", func(d *Definition) { d.Stages[0].Members.Exclude = []string{} }, ErrSourceMembers},
 		{"source with two tenants (I2)", func(d *Definition) { d.Stages[0].Members.Tenants = []string{"src-t", "mid-t"} }, ErrSourceMembers},
 		{"source with entry (I2)", func(d *Definition) { d.Stages[0].Entry = &db.StageEntry{RequireApproval: true} }, ErrSourceGate},
 		{"upstream not found (I1)", func(d *Definition) { d.Stages[2].Upstream = "nope" }, ErrUpstreamNotFound},
@@ -216,6 +219,41 @@ func TestDecode(t *testing.T) {
 		}
 		if docs[0].Doc.Stages[2].AutoPromote {
 			t.Fatal("autoPromote must not be settable from YAML")
+		}
+	})
+	t.Run("unknown field with spaces is a warning", func(t *testing.T) {
+		for _, key := range []string{"unknown key", "unknown not found in type key"} {
+			y := strings.Replace(sampleYAML, "description: demo", "description: demo\n"+key+": true", 1)
+			y = strings.Replace(y, "      tenants: [mid-t]", "      tenants: [mid-t]\n      unknown members: [typo]", 1)
+			docs, err := Decode([]byte(y))
+			if err != nil || len(docs) != 1 {
+				t.Fatalf("decode %q: err=%v docs=%+v", key, err, docs)
+			}
+			d := docs[0]
+			if len(d.Errors) != 0 || len(d.Warnings) != 2 {
+				t.Fatalf("unknown fields must only warn: %+v", d)
+			}
+			for i, want := range []string{key, "unknown members"} {
+				w := d.Warnings[i]
+				if w.Code != WarnUnknownField || w.Path == "" || !strings.Contains(w.Message, "field "+want+" (line ") {
+					t.Fatalf("missing warning for %q: %+v", want, w)
+				}
+			}
+			if d.Doc.Name != "commerce" || d.Doc.Stages[1].Members.Tenants[0] != "mid-t" {
+				t.Fatalf("known fields lost: %+v", d.Doc)
+			}
+		}
+	})
+	t.Run("unknown field with spaces does not hide type errors", func(t *testing.T) {
+		y := strings.Replace(sampleYAML, "description: demo", "description: demo\nunknown key: true", 1)
+		y = strings.Replace(y, "      n: 1", "      n: many", 1)
+		docs, err := Decode([]byte(y))
+		if err != nil || len(docs) != 1 {
+			t.Fatalf("decode: err=%v docs=%+v", err, docs)
+		}
+		if len(docs[0].Warnings) != 1 || docs[0].Warnings[0].Code != WarnUnknownField ||
+			len(docs[0].Errors) != 1 || docs[0].Errors[0].Code != ErrParse {
+			t.Fatalf("want both warning and parse error: %+v", docs[0])
 		}
 	})
 	t.Run("JSON input", func(t *testing.T) {
@@ -549,6 +587,25 @@ func TestPlanI4(t *testing.T) {
 	}
 }
 
+func TestPlanI4IsIndependentOfReadiness(t *testing.T) {
+	for _, mode := range []db.TransportMode{db.TransportModeDirect, db.TransportModeTMS} {
+		t.Run(string(mode), func(t *testing.T) {
+			d := chainDef(mode)
+			d.Stages[1].Members = mem{Tenants: []string{"mid-t", "prod-a"}}
+			e := chainEnv()
+			for _, ready := range []bool{false, true} {
+				tenant := e.Tenants[3]
+				tenant.Onboarded, tenant.TmsReady = ready, ready
+				e.Tenants[3] = tenant
+				r := Plan(d, e, Origin{})
+				if !hasCode(r.Violations, ErrTenantInManyStages) || !slices.Equal(r.Membership[3], []string{"mid", "end"}) {
+					t.Fatalf("I4 must already include unready tenants: ready=%v violations=%+v membership=%v", ready, r.Violations, r.Membership[3])
+				}
+			}
+		})
+	}
+}
+
 func TestPlanInvalidDefinitionHasNoPlan(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -600,6 +657,55 @@ func TestDiff(t *testing.T) {
 
 	if ch := Diff(nil, a); len(ch) != 3 || ch[0].Kind != ChangeStageAdded {
 		t.Fatalf("nil base: %+v", ch)
+	}
+}
+
+func TestMemberDeltaByName(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		before, after  []PlanMember
+		added, removed []string
+	}{
+		{"same name with new ID", []PlanMember{{1, "a"}}, []PlanMember{{2, "a"}}, nil, nil},
+		{"different names with same ID", []PlanMember{{1, "a"}}, []PlanMember{{1, "b"}}, []string{"b"}, []string{"a"}},
+		{"swapped IDs", []PlanMember{{1, "a"}, {2, "b"}}, []PlanMember{{2, "a"}, {1, "b"}}, nil, nil},
+		{"order and duplicates", []PlanMember{{1, "a"}, {2, "b"}}, []PlanMember{{3, "b"}, {4, "a"}, {5, "a"}}, nil, nil},
+		{"sorted changes", []PlanMember{{1, "d"}, {2, "b"}}, []PlanMember{{3, "c"}, {4, "b"}, {5, "a"}}, []string{"a", "c"}, []string{"d"}},
+		{"all added", nil, []PlanMember{{1, "b"}, {2, "a"}}, []string{"a", "b"}, nil},
+		{"all removed", []PlanMember{{1, "b"}, {2, "a"}}, nil, nil, []string{"a", "b"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			added, removed := memberDelta(c.before, c.after)
+			if !slices.Equal(added, c.added) || !slices.Equal(removed, c.removed) {
+				t.Fatalf("want added=%v removed=%v, got added=%v removed=%v", c.added, c.removed, added, removed)
+			}
+		})
+	}
+}
+
+func TestDiffRecreatedTenantKeepsName(t *testing.T) {
+	for _, id := range []uint{1, 3} { // source and ordinary member
+		e := chainEnv()
+		base := Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan
+		recreated := e.Tenants[id]
+		delete(e.Tenants, id)
+		recreated.ID += 100
+		e.Tenants[recreated.ID] = recreated
+		if changes := Diff(base, Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan); len(changes) != 0 {
+			t.Fatalf("recreated %q with same name must not produce a semantic diff: %+v", recreated.Name, changes)
+		}
+	}
+}
+
+func TestDiffRenamedSourceStageKeepsTenant(t *testing.T) {
+	e := chainEnv()
+	base := Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan
+	d := chainDef(db.TransportModeDirect)
+	d.Stages[0].Name = "origin"
+	d.Stages[1].Upstream = "origin"
+	changes := Diff(base, Plan(d, e, Origin{}).Plan)
+	if len(changes) != 3 || changeKeys(changes)[string(ChangeSourceTenant)+":origin"] {
+		t.Fatalf("stage rename must not invent a source tenant change: %+v", changes)
 	}
 }
 

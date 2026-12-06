@@ -53,8 +53,8 @@ func Validate(def Definition) []Issue {
 		m := s.Members
 
 		if s.Upstream == "" {
-			if len(dedupe(m.Tenants)) != 1 || m.Selector != nil {
-				add(ErrSourceMembers, p+".members", s.Name, "the source stage must list exactly one tenant in tenants and must not use selector")
+			if len(dedupe(m.Tenants)) != 1 || m.Selector != nil || m.Exclude != nil {
+				add(ErrSourceMembers, p+".members", s.Name, "the source stage must list exactly one tenant in tenants and must not use selector or exclude")
 			}
 			if s.Entry != nil || s.Exit != nil {
 				add(ErrSourceGate, p, s.Name, "the source stage must not define entry or exit")

@@ -19,7 +19,7 @@ type Decoded struct {
 }
 
 // "line 7: field tenant not found in type db.TopologyMembers[string]"
-var unknownFieldMsg = regexp.MustCompile(`^line (\d+): field (\S+) not found in type`)
+var unknownFieldMsg = regexp.MustCompile(`^line (\d+): field (.+) not found in type`)
 
 // Decode parses one or more documents separated by "---". JSON input is
 // accepted as well (JSON is valid YAML). Unknown fields are reported as

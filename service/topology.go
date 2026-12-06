@@ -416,9 +416,13 @@ func (s *Service) previewTopology(env topology.Env, in TopologyInput, cur *curre
 	var base *topology.ExecutionPlan
 	if cur != nil {
 		p.TopologyID = cur.row.ID
-		origin = originOf(cur.row.ID, cur.row.CurrentRevision+1, def)
-		base = topology.Plan(cur.rev.Definition, env, originOf(cur.row.ID, cur.row.CurrentRevision, cur.rev.Definition)).Plan
 		p.Changed = p.hash != cur.rev.DefinitionHash
+		revision := cur.row.CurrentRevision
+		if p.Changed {
+			revision++
+		}
+		origin = originOf(cur.row.ID, revision, def)
+		base = topology.Plan(cur.rev.Definition, env, originOf(cur.row.ID, cur.row.CurrentRevision, cur.rev.Definition)).Plan
 	} else {
 		p.Changed = true
 	}

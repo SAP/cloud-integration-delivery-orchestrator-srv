@@ -34,7 +34,9 @@ type PlanChange struct {
 // and generation time are ignored. A stage is identified by its name (runtime
 // state refers to stages by name, 02 §2.4), so a renamed stage is a removed
 // plus an added stage. before may be nil (a topology being created), in which
-// case every stage is added.
+// case every stage is added. Members are compared by immutable tenant name
+// (D31); recreating a tenant with the same name is not a semantic difference.
+// This comparison does not change the runtime tenant IDs stored in either plan.
 func Diff(before, after *ExecutionPlan) []PlanChange {
 	var out []PlanChange
 	if after == nil {
@@ -88,8 +90,8 @@ func Diff(before, after *ExecutionPlan) []PlanChange {
 }
 
 // sourceChanges compares the source stages' members by role, not by stage
-// name, so renaming the source stage cannot hide a source tenant change (a
-// refresh rejects it, 02 §2.4). A source stage holds at most one member: a
+// name, so renaming the source stage cannot hide a source tenant name change.
+// A source stage holds at most one member: a
 // swap is a source tenant change; a member that only appears or disappears
 // (the source tenant became ready / unavailable) is reported as such.
 func sourceChanges(before, after *ExecutionPlan) []PlanChange {
@@ -137,21 +139,21 @@ func memberNames(members []PlanMember) []string {
 }
 
 func memberDelta(before, after []PlanMember) (added, removed []string) {
-	byID := func(members []PlanMember) map[uint]string {
-		names := make(map[uint]string, len(members))
+	byName := func(members []PlanMember) map[string]bool {
+		names := make(map[string]bool, len(members))
 		for _, m := range members {
-			names[m.TenantID] = m.Tenant
+			names[m.Tenant] = true
 		}
 		return names
 	}
-	namesBefore, namesAfter := byID(before), byID(after)
-	for id, name := range namesAfter {
-		if _, ok := namesBefore[id]; !ok {
+	namesBefore, namesAfter := byName(before), byName(after)
+	for name := range namesAfter {
+		if !namesBefore[name] {
 			added = append(added, name)
 		}
 	}
-	for id, name := range namesBefore {
-		if _, ok := namesAfter[id]; !ok {
+	for name := range namesBefore {
+		if !namesAfter[name] {
 			removed = append(removed, name)
 		}
 	}
