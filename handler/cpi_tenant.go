@@ -18,14 +18,11 @@ import (
 // UpsertCpiTenant creates or updates a CpiTenant.
 //
 // Create semantics (ID == 0):
-//   - Sets LifecycleState = DRAFT.
-//   - Returns 409 if (CfApiEndpoint, CfOrg) pair is already in use by another active tenant.
+//   - Creates a DRAFT placeholder with Name and Group; 409 if the name is taken.
 //
 // Update semantics (ID > 0):
-//   - If any key CF identity field changed (CfApiEndpoint, CfOrg, CfSpace),
-//     resets LifecycleState to DRAFT and clears all prerequisite status fields
-//     so stale bootstrap results are not trusted.
-//   - LifecycleState is never writable by callers; it is managed by the service layer.
+//   - Only Group is writable. Name is immutable (400 when a different name is
+//     sent); CF identity, lifecycle and TMS fields are owned by their service modules.
 func (h *Handler) UpsertCpiTenant(ctx *gin.Context) {
 	var input db.CpiTenant
 	if err := ctx.ShouldBindJSON(&input); err != nil {
@@ -77,19 +74,21 @@ func (h *Handler) UpsertCpiTenant(ctx *gin.Context) {
 		return
 	}
 
+	// Tenant names are immutable after creation: topologies reference tenants
+	// by name (RFC 032 D31). An omitted name keeps the current one.
+	if input.Name != "" && input.Name != existing.Name {
+		FailCode(ctx, 400, "TENANT_NAME_IMMUTABLE", "tenant name cannot be changed after creation")
+		return
+	}
+
 	// Whitelist update: only allow operator-editable fields.
 	// All other fields (CF identity, lifecycle, TMS extension, prerequisites,
 	// destinations) are managed exclusively by their owning service modules
 	// and are never written here — no guard needed.
 	if err := h.db.Model(&existing).Updates(map[string]any{
-		"name":       input.Name,
 		"group":      input.Group,
 		"updated_by": input.UpdatedBy,
 	}).Error; err != nil {
-		if db.IsUniqueViolation(err) {
-			FailCode(ctx, 409, "TENANT_NAME_EXISTS", fmt.Sprintf("tenant name %q already exists", input.Name))
-			return
-		}
 		Fail(ctx, 500, err.Error())
 		return
 	}

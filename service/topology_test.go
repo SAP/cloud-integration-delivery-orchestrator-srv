@@ -1,0 +1,529 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"gorm.io/gorm"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/topology"
+)
+
+// ── fixtures ─────────────────────────────────────────────────────────────────
+
+type topoFixture struct {
+	t       *testing.T
+	svc     *Service
+	tenants map[string]uint
+}
+
+func newTopoFixture(t *testing.T, tmsClient *mockTMSClient) *topoFixture {
+	t.Helper()
+	var svc *Service
+	if tmsClient != nil {
+		svc = newTestService(nil, testServiceOpts{tms: tmsClient})
+	} else {
+		svc = newTestService(nil)
+	}
+	f := &topoFixture{t: t, svc: svc, tenants: map[string]uint{}}
+	t.Cleanup(func() {
+		testDB.Exec("DELETE FROM delivery_topology_revisions")
+		testDB.Exec("DELETE FROM delivery_topologies")
+		testDB.Exec("DELETE FROM central_tms_contexts")
+		for _, id := range f.tenants {
+			testDB.Unscoped().Delete(&db.CpiTenant{}, id)
+		}
+	})
+	return f
+}
+
+// tenant creates an onboarded, TMS-ready tenant bound to node.
+func (f *topoFixture) tenant(name string, node uint, labels map[string]string) uint {
+	f.t.Helper()
+	t := db.CpiTenant{Name: name, CfApiEndpoint: "https://api.cf." + name, CfOrg: name,
+		LifecycleState: lifecycle.TenantReady, TmsExtensionState: lifecycle.TmsBootstrapped,
+		TmsSourceNodeID: node, Labels: labels}
+	if err := testDB.Create(&t).Error; err != nil {
+		f.t.Fatalf("create tenant %s: %v", name, err)
+	}
+	f.tenants[name] = t.ID
+	return t.ID
+}
+
+func yamlInput(t *testing.T, y string) TopologyInput {
+	t.Helper()
+	docs, err := topology.Decode([]byte(y))
+	if err != nil || len(docs) != 1 {
+		t.Fatalf("decode: %v (%d docs)", err, len(docs))
+	}
+	return TopologyInput{Doc: docs[0].Doc, DecodeErrors: docs[0].Errors, DecodeWarnings: docs[0].Warnings}
+}
+
+const p1TopoYAML = `schemaVersion: 1
+kind: DeliveryTopology
+name: p1-topo
+transportMode: DIRECT
+stages:
+  - name: src
+    members: {tenants: [p1-src]}
+  - name: prod
+    upstream: src
+    members:
+      selector: {tier: p1prod}
+`
+
+func (f *topoFixture) create(y string) TopologyPreview {
+	f.t.Helper()
+	p, err := f.svc.CreateTopology(context.Background(), yamlInput(f.t, y), "alice", false)
+	if err != nil {
+		f.t.Fatalf("create: %v %+v", err, p)
+	}
+	return p
+}
+
+func revisionCount(t *testing.T, id uint) int64 {
+	var n int64
+	testDB.Model(&db.DeliveryTopologyRevision{}).Where("topology_id = ?", id).Count(&n)
+	return n
+}
+
+// ── create / update ─────────────────────────────────────────────────────────
+
+func TestCreateTopology_DryRunAndApply(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	f.tenant("p1-prod-a", 0, map[string]string{"tier": "p1prod"})
+	ctx := context.Background()
+
+	dry, err := f.svc.CreateTopology(ctx, yamlInput(t, p1TopoYAML), "alice", true)
+	if err != nil || len(dry.Violations) != 0 || dry.Plan == nil {
+		t.Fatalf("dry-run: %v %+v", err, dry)
+	}
+	var n int64
+	testDB.Model(&db.DeliveryTopology{}).Count(&n)
+	if n != 0 {
+		t.Fatal("dry-run must not persist")
+	}
+
+	p := f.create(p1TopoYAML)
+	if p.TopologyID == 0 || p.Revision != 1 || p.Plan.Origin.TopologyID != p.TopologyID {
+		t.Fatalf("unexpected preview %+v", p)
+	}
+	var rev db.DeliveryTopologyRevision
+	testDB.Where("topology_id = ?", p.TopologyID).First(&rev)
+	if rev.CreatedBy != "alice" || rev.Definition.Stages[0].Members.Tenants[0] != "p1-src" {
+		t.Fatalf("revision stored wrong: %+v", rev)
+	}
+
+	detail, err := f.svc.GetTopology(ctx, p.TopologyID)
+	if err != nil || detail.Document.Stages[0].Members.Tenants[0] != "p1-src" {
+		t.Fatalf("detail: %v %+v", err, detail.Document)
+	}
+	if got := detail.Plan.Stages[1].Members; len(got) != 1 || got[0].Tenant != "p1-prod-a" {
+		t.Fatalf("plan members %+v", got)
+	}
+}
+
+func TestCreateTopology_Rejections(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	ctx := context.Background()
+
+	bad := strings.Replace(p1TopoYAML, "[p1-src]", "[ghost]", 1)
+	p, err := f.svc.CreateTopology(ctx, yamlInput(t, bad), "alice", false)
+	if !errors.Is(err, ErrTopologyInvalid) || p.Violations[0].Code != topology.ErrTenantNotFound {
+		t.Fatalf("want ErrTopologyInvalid/TENANT_NOT_FOUND, got %v %+v", err, p)
+	}
+
+	f.create(p1TopoYAML)
+	p, err = f.svc.CreateTopology(ctx, yamlInput(t, p1TopoYAML), "alice", false)
+	if !errors.Is(err, ErrTopologyInvalid) || p.Violations[0].Code != errTopologyNameTaken {
+		t.Fatalf("want name taken, got %v %+v", err, p)
+	}
+}
+
+func TestUpdateTopology_Revisions(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	f.tenant("p1-prod-a", 0, map[string]string{"tier": "p1prod"})
+	f.tenant("p1-prod-b", 0, nil)
+	ctx := context.Background()
+	id := f.create(p1TopoYAML).TopologyID
+
+	// Same definition with explicit defaults → no new revision.
+	same := p1TopoYAML + "    exit: {threshold: ALL}\n    entry: {requireApproval: false}\n"
+	p, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, same), "bob", false)
+	if err != nil || p.Changed || p.Revision != 1 || revisionCount(t, id) != 1 {
+		t.Fatalf("no-op update: %v changed=%v rev=%d count=%d", err, p.Changed, p.Revision, revisionCount(t, id))
+	}
+
+	// Real change → revision 2, diff shows added member.
+	changed := strings.Replace(p1TopoYAML, "selector: {tier: p1prod}", "selector: {tier: p1prod}\n      tenants: [p1-prod-b]", 1)
+	p, err = f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, changed), "bob", false)
+	if err != nil || !p.Changed || p.Revision != 2 || revisionCount(t, id) != 2 {
+		t.Fatalf("update: %v %+v", err, p)
+	}
+	if len(p.Changes) != 1 || p.Changes[0].Kind != topology.ChangeMembersAdded {
+		t.Fatalf("changes %+v", p.Changes)
+	}
+
+	// Stale base revision → conflict.
+	if _, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, p1TopoYAML), "bob", false); !errors.Is(err, ErrTopologyRevisionConflict) {
+		t.Fatalf("want conflict, got %v", err)
+	}
+
+	revs, err := f.svc.ListTopologyRevisions(ctx, id)
+	if err != nil || len(revs) != 2 || revs[0].Revision != 2 || revs[0].CreatedBy != "bob" {
+		t.Fatalf("revisions %v %+v", err, revs)
+	}
+	doc, rev, err := f.svc.GetTopologyRevisionDocument(ctx, id, 1)
+	if err != nil || rev != 1 || len(doc.Stages[1].Members.Tenants) != 0 {
+		t.Fatalf("revision 1 document: %v %+v", err, doc)
+	}
+}
+
+func TestDeleteTopology(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	id := f.create(p1TopoYAML).TopologyID
+	ctx := context.Background()
+	if err := f.svc.DeleteTopology(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.GetTopology(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
+		t.Fatalf("want not found, got %v", err)
+	}
+	if err := f.svc.DeleteTopology(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
+		t.Fatalf("second delete: %v", err)
+	}
+	// The name can be reused after soft delete; the deleted topology stays hidden.
+	f.create(p1TopoYAML)
+	if list, _ := f.svc.ListTopologies(ctx); len(list) != 1 || list[0].ID == id {
+		t.Fatalf("list after recreate: %+v", list)
+	}
+	if _, err := f.svc.ListTopologyRevisions(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
+		t.Fatalf("revisions of a deleted topology: %v", err)
+	}
+}
+
+func TestUpdateTopology_CompareAndSwapConflict(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	ctx := context.Background()
+	id := f.create(p1TopoYAML).TopologyID
+	changed := strings.Replace(p1TopoYAML, "transportMode: DIRECT", "description: x\ntransportMode: DIRECT", 1)
+	p, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, changed), "bob", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another update commits between the pre-check and the write.
+	if _, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, changed), "carol", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.Transaction(func(tx *gorm.DB) error {
+		return writeRevisionWithTx(tx, id, 1, p, "bob")
+	}); !errors.Is(err, ErrTopologyRevisionConflict) {
+		t.Fatalf("want conflict, got %v", err)
+	}
+	if revisionCount(t, id) != 2 {
+		t.Fatalf("the losing write must not add a revision: %d", revisionCount(t, id))
+	}
+}
+
+func TestUpdateTopology_Rename(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	ctx := context.Background()
+	id := f.create(p1TopoYAML).TopologyID
+	other := f.create(strings.Replace(p1TopoYAML, "name: p1-topo", "name: p1-other", 1)).TopologyID
+	gone := f.create(strings.Replace(p1TopoYAML, "name: p1-topo", "name: p1-gone", 1)).TopologyID
+	if err := f.svc.DeleteTopology(ctx, gone); err != nil {
+		t.Fatal(err)
+	}
+
+	// Taken by another active topology → violation.
+	taken := strings.Replace(p1TopoYAML, "name: p1-topo", "name: p1-other", 1)
+	if p, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, taken), "bob", false); !errors.Is(err, ErrTopologyInvalid) ||
+		p.Violations[len(p.Violations)-1].Code != errTopologyNameTaken {
+		t.Fatalf("want name taken, got %v %+v", err, p.Violations)
+	}
+	// Keeping its own name is not a conflict; a soft-deleted topology's name is free.
+	free := strings.Replace(p1TopoYAML, "name: p1-topo", "name: p1-gone", 1)
+	p, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, free), "bob", false)
+	if err != nil || p.Revision != 2 {
+		t.Fatalf("rename to a deleted topology's name: %v %+v", err, p)
+	}
+	if d, _ := f.svc.GetTopology(ctx, id); d.Name != "p1-gone" || d.Plan.Origin.TopologyName != "p1-gone" {
+		t.Fatalf("detail after rename: %+v", d.TopologySummary)
+	}
+	if d, _ := f.svc.GetTopology(ctx, other); d.Name != "p1-other" {
+		t.Fatalf("other topology changed: %+v", d.TopologySummary)
+	}
+}
+
+func TestListTopologies_CurrentRevisionOnly(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	ctx := context.Background()
+	id := f.create(p1TopoYAML).TopologyID
+	changed := strings.Replace(p1TopoYAML, "transportMode: DIRECT", "description: second\ntransportMode: DIRECT", 1)
+	if _, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, changed), "bob", false); err != nil {
+		t.Fatal(err)
+	}
+	list, err := f.svc.ListTopologies(ctx)
+	if err != nil || len(list) != 1 || list[0].CurrentRevision != 2 || list[0].Description != "second" {
+		t.Fatalf("list: %v %+v", err, list)
+	}
+}
+
+// ── TMS environment ─────────────────────────────────────────────────────────
+
+func TestTopologyEnv_TmsAvailability(t *testing.T) {
+	ctx := context.Background()
+
+	f := newTopoFixture(t, nil)
+	env, err := f.svc.TopologyEnv(ctx, true)
+	if err != nil || env.Tms != nil || env.TmsUnavailable != lifecycle.TmsReasonCentralTmsNotConfigured {
+		t.Fatalf("not configured: %v %+v", err, env.TmsUnavailable)
+	}
+	testDB.Create(&db.CentralTmsContext{TmsApiDestinationName: "TMS_DEST"})
+	if env, _ = f.svc.TopologyEnv(ctx, true); env.TmsUnavailable != lifecycle.TmsReasonCentralTmsNotLoaded {
+		t.Fatalf("not loaded: %s", env.TmsUnavailable)
+	}
+
+	failing := newTopoFixture(t, &mockTMSClient{nodesErr: errors.New("boom")})
+	if env, _ = failing.svc.TopologyEnv(ctx, true); env.TmsUnavailable != TmsReasonReadFailed {
+		t.Fatalf("read failed: %s", env.TmsUnavailable)
+	}
+
+	ok := newTopoFixture(t, &mockTMSClient{
+		nodes:  []db.TransportNode{{ID: 1, Name: "N1"}, {ID: 2, Name: "N2"}},
+		routes: []db.TransportRoute{{SourceNodeID: 1, TargetNodeID: 2}},
+	})
+	env, _ = ok.svc.TopologyEnv(ctx, true)
+	if env.Tms == nil || env.Tms.Nodes[2] != "N2" || len(env.Tms.Routes) != 1 {
+		t.Fatalf("graph %+v", env.Tms)
+	}
+}
+
+func TestTopologyPlan_TmsUnreachable(t *testing.T) {
+	f := newTopoFixture(t, &mockTMSClient{
+		nodes:  []db.TransportNode{{ID: 1, Name: "N1"}, {ID: 2, Name: "N2"}, {ID: 3, Name: "N3"}},
+		routes: []db.TransportRoute{{SourceNodeID: 1, TargetNodeID: 2}},
+	})
+	f.tenant("p1-src", 1, nil)
+	f.tenant("p1-prod-a", 2, map[string]string{"tier": "p1prod"})
+	f.tenant("p1-prod-b", 3, map[string]string{"tier": "p1prod"})
+	p := f.create(strings.Replace(p1TopoYAML, "DIRECT", "TMS", 1))
+
+	var x *topology.Exclusion
+	for i := range p.Plan.Report.Excluded {
+		if p.Plan.Report.Excluded[i].Tenant == "p1-prod-b" {
+			x = &p.Plan.Report.Excluded[i]
+		}
+	}
+	if x == nil || x.Cause != topology.CauseUnreachable || !strings.Contains(x.Detail, "p1-src") {
+		t.Fatalf("p1-prod-b should be UNREACHABLE: %+v", p.Plan.Report.Excluded)
+	}
+}
+
+// ── labels ──────────────────────────────────────────────────────────────────
+
+const p1TwoStageYAML = `schemaVersion: 1
+kind: DeliveryTopology
+name: p1-two
+transportMode: DIRECT
+stages:
+  - name: src
+    members: {tenants: [p1-src]}
+  - name: test
+    upstream: src
+    members: {selector: {tier: p1test}}
+  - name: prod
+    upstream: test
+    members: {selector: {tier: p1prod}}
+`
+
+func TestTenantLabels_PlanAndApply(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	f.tenant("p1-other", 0, map[string]string{"tier": "p1prod"})
+	tid := f.tenant("p1-new", 0, nil)
+	id := f.create(p1TwoStageYAML).TopologyID
+	ctx := context.Background()
+
+	// Join.
+	res, err := f.svc.PlanTenantLabels(ctx, tid, map[string]string{"tier": "p1test"})
+	if err != nil || len(res.Changes) != 1 || res.Changes[0].Kind != LabelChangeJoin || res.Changes[0].ToStage != "test" {
+		t.Fatalf("join: %v %+v", err, res)
+	}
+	if !hasWarning(res.Warnings, LabelWarnNewValue) {
+		t.Fatalf("p1test is a new value: %+v", res.Warnings)
+	}
+	if hasWarning(res.Warnings, topology.RejectStageEmpty) {
+		t.Fatalf("joining the empty stage removes STAGE_EMPTY, it must not warn: %+v", res.Warnings)
+	}
+	if _, err := f.svc.ApplyTenantLabels(ctx, tid, map[string]string{"tier": "p1test"}, false, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	var stored db.CpiTenant
+	testDB.First(&stored, tid)
+	if stored.Labels["tier"] != "p1test" || stored.UpdatedBy != "alice" {
+		t.Fatalf("labels not stored: %+v", stored.Labels)
+	}
+
+	// Move across stages requires confirm.
+	if _, err := f.svc.ApplyTenantLabels(ctx, tid, map[string]string{"tier": "p1prod"}, false, "alice"); !errors.Is(err, ErrLabelsConfirmRequired) {
+		t.Fatalf("want confirm required, got %v", err)
+	}
+	if res, err = f.svc.ApplyTenantLabels(ctx, tid, map[string]string{"tier": "p1prod"}, true, "alice"); err != nil || res.Changes[0].Kind != LabelChangeMove {
+		t.Fatalf("move: %v %+v", err, res)
+	}
+	// p1-new was the only member of test: the move empties it, a new rejection
+	// reported as a warning that does not block apply.
+	if !hasWarning(res.Warnings, topology.RejectStageEmpty) {
+		t.Fatalf("emptying test should warn STAGE_EMPTY: %+v", res.Warnings)
+	}
+
+	// Leave all topologies.
+	res, _ = f.svc.PlanTenantLabels(ctx, tid, map[string]string{})
+	if len(res.Changes) != 1 || res.Changes[0].Kind != LabelChangeLeave || !hasWarning(res.Warnings, LabelWarnLeavesAll) {
+		t.Fatalf("leave: %+v", res)
+	}
+
+	// I4: matching two stages at once is rejected.
+	both := strings.Replace(p1TwoStageYAML, "{selector: {tier: p1prod}}", "{selector: {zone: p1z}}", 1)
+	both = strings.Replace(both, "{selector: {tier: p1test}}", "{selector: {tier: p1prod}}", 1)
+	if _, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, both), "bob", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ApplyTenantLabels(ctx, tid, map[string]string{"tier": "p1prod", "zone": "p1z"}, true, "alice"); !errors.Is(err, ErrLabelsI4Violation) {
+		t.Fatalf("want I4 violation, got %v", err)
+	}
+	// Another tenant's existing I4 violation does not block this tenant.
+	var other db.CpiTenant
+	testDB.Where("name = ?", "p1-other").First(&other)
+	other.Labels = map[string]string{"tier": "p1prod", "zone": "p1z"}
+	testDB.Model(&other).Select("labels").Updates(&other)
+	if d, err := f.svc.GetTopology(ctx, id); err != nil || !hasWarning(d.Violations, topology.ErrTenantInManyStages) {
+		t.Fatalf("setup: p1-other should violate I4: %v %+v", err, d.Violations)
+	}
+	if res, err = f.svc.PlanTenantLabels(ctx, tid, map[string]string{"tier": "p1prod"}); err != nil || len(res.Violations) != 0 {
+		t.Fatalf("other tenant's violation leaked: %v %+v", err, res.Violations)
+	}
+
+	// Invalid label format.
+	if _, err := f.svc.PlanTenantLabels(ctx, tid, map[string]string{"-bad": "x"}); !errors.Is(err, ErrLabelsInvalid) {
+		t.Fatalf("want invalid, got %v", err)
+	}
+	if _, err := f.svc.PlanTenantLabels(ctx, 999999, nil); !errors.Is(err, ErrTenantNotFound) {
+		t.Fatalf("want not found, got %v", err)
+	}
+
+	// Labels never touch Group.
+	testDB.First(&stored, tid)
+	if stored.Group != "" {
+		t.Fatalf("group changed: %q", stored.Group)
+	}
+}
+
+func TestTenantLabels_NotReadyWarningAndMembership(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	tid := f.tenant("p1-new", 0, nil)
+	testDB.Model(&db.CpiTenant{}).Where("id = ?", tid).Update("lifecycle_state", lifecycle.TenantConfigured)
+	f.create(p1TwoStageYAML)
+	ctx := context.Background()
+
+	res, err := f.svc.PlanTenantLabels(ctx, tid, map[string]string{"tier": "p1test"})
+	if err != nil || !hasWarning(res.Warnings, LabelWarnNotReady) {
+		t.Fatalf("want NOT_READY warning: %v %+v", err, res.Warnings)
+	}
+	if _, err := f.svc.ApplyTenantLabels(ctx, tid, map[string]string{"tier": "p1test"}, false, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := f.svc.TenantTopologies(ctx, tid)
+	if err != nil || len(ms) != 1 || ms[0].Stage != "test" || ms[0].Status != MembershipStatus(topology.CauseNotReady) {
+		t.Fatalf("membership: %v %+v", err, ms)
+	}
+	ms, _ = f.svc.TenantTopologies(ctx, f.tenants["p1-src"])
+	if len(ms) != 1 || ms[0].Status != MembershipMember {
+		t.Fatalf("source membership: %+v", ms)
+	}
+
+	usage, err := f.svc.LabelUsage(ctx)
+	if err != nil || len(usage) != 1 || usage[0].Key != "tier" || usage[0].Values[0].Count != 1 {
+		t.Fatalf("usage: %v %+v", err, usage)
+	}
+}
+
+func TestTenantLabels_ApplyDetectsConcurrentChange(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	tid := f.tenant("p1-new", 0, map[string]string{"tier": "a"})
+	basis := map[string]string{"tier": "a"}
+	// Another apply commits after this one planned on {tier: a}.
+	if err := testDB.Transaction(func(tx *gorm.DB) error {
+		return writeLabelsWithTx(tx, tid, basis, map[string]string{"tier": "b"}, "carol")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.Transaction(func(tx *gorm.DB) error {
+		return writeLabelsWithTx(tx, tid, basis, map[string]string{"tier": "c"}, "bob")
+	}); !errors.Is(err, ErrLabelsChanged) {
+		t.Fatalf("want ErrLabelsChanged, got %v", err)
+	}
+	var stored db.CpiTenant
+	testDB.First(&stored, tid)
+	if stored.Labels["tier"] != "b" || stored.UpdatedBy != "carol" {
+		t.Fatalf("the first apply must win: %+v %s", stored.Labels, stored.UpdatedBy)
+	}
+}
+
+func TestTenantLabels_ApplyOnDeletedTenant(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	tid := f.tenant("p1-gone", 0, nil)
+	testDB.Delete(&db.CpiTenant{}, tid)
+	if _, err := f.svc.ApplyTenantLabels(context.Background(), tid, map[string]string{"tier": "x"}, true, "alice"); !errors.Is(err, ErrTenantNotFound) {
+		t.Fatalf("want ErrTenantNotFound, got %v", err)
+	}
+}
+
+func TestTenantLabels_TmsUnreadableWarning(t *testing.T) {
+	f := newTopoFixture(t, nil) // no Central TMS configured → R3
+	f.tenant("p1-src", 1, nil)
+	tid := f.tenant("p1-new", 2, nil)
+	f.create(strings.Replace(p1TwoStageYAML, "transportMode: DIRECT", "transportMode: TMS", 1))
+
+	res, err := f.svc.PlanTenantLabels(context.Background(), tid, map[string]string{"tier": "p1test"})
+	if err != nil || !hasWarning(res.Warnings, LabelWarnReachabilityUnknown) || len(res.Violations) != 0 {
+		t.Fatalf("want REACHABILITY_UNKNOWN warning: %v %+v", err, res)
+	}
+}
+
+func hasWarning(ws []topology.Issue, code topology.IssueCode) bool {
+	for _, w := range ws {
+		if w.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+// ── no runtime readers in P1 ────────────────────────────────────────────────
+
+func TestDeliveryPathDoesNotReadTopology(t *testing.T) {
+	for _, f := range []string{"sync_status.go", "deliver.go", "approve.go", "dr.go", "checks.go", "version_compare.go"} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(b)
+		if strings.Contains(src, "pkg/topology") || strings.Contains(src, "DeliveryTopology") {
+			t.Fatalf("%s references the topology model; P1 must not have runtime readers", f)
+		}
+	}
+}

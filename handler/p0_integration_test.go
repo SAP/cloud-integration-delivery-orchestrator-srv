@@ -354,7 +354,8 @@ func TestUpsertCpiTenant_Update_IgnoresTmsFields(t *testing.T) {
 	// Try to update with TMS fields in the body — they should be ignored.
 	body := map[string]any{
 		"ID":                    tenant.ID,
-		"Name":                  "whitelist-test-renamed",
+		"Name":                  "whitelist-test",
+		"Group":                 "new-group",
 		"TmsExtensionState":     "not_started",
 		"TmsSourceNodeName":     "hacked-node",
 		"TmsSourceNodeID":       999,
@@ -374,9 +375,9 @@ func TestUpsertCpiTenant_Update_IgnoresTmsFields(t *testing.T) {
 	var got db.CpiTenant
 	database.First(&got, tenant.ID)
 
-	// Name should be updated (whitelist field).
-	if got.Name != "whitelist-test-renamed" {
-		t.Errorf("Name = %q, want %q", got.Name, "whitelist-test-renamed")
+	// Group should be updated (whitelist field).
+	if got.Group != "new-group" {
+		t.Errorf("Group = %q, want %q", got.Group, "new-group")
 	}
 	// Protected fields should be unchanged.
 	if got.TmsExtensionState != lifecycle.TmsBootstrapped {
@@ -393,5 +394,34 @@ func TestUpsertCpiTenant_Update_IgnoresTmsFields(t *testing.T) {
 	}
 	if got.LifecycleState != lifecycle.TenantReady {
 		t.Errorf("LifecycleState = %q, want %q (should be ignored)", got.LifecycleState, lifecycle.TenantReady)
+	}
+}
+
+// RFC 032 D31: topologies reference tenants by name, so names are immutable.
+func TestUpsertCpiTenant_Update_RejectsRename(t *testing.T) {
+	h, database := newTestHandler(t)
+	tenant := db.CpiTenant{Name: "immutable-name", CfApiEndpoint: "https://api.cf.example", CfOrg: "org-immutable"}
+	if err := database.Create(&tenant).Error; err != nil {
+		t.Fatalf("create tenant: %v", err)
+	}
+	t.Cleanup(func() { database.Unscoped().Delete(&db.CpiTenant{}, tenant.ID) })
+
+	w := postJSON(t, h.UpsertCpiTenant, map[string]any{"ID": tenant.ID, "Name": "renamed", "Group": "g"})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
+	}
+	var got db.CpiTenant
+	database.First(&got, tenant.ID)
+	if got.Name != "immutable-name" || got.Group != "" {
+		t.Fatalf("tenant changed: %+v", got)
+	}
+
+	// Omitting the name keeps it and still updates the group.
+	if w := postJSON(t, h.UpsertCpiTenant, map[string]any{"ID": tenant.ID, "Group": "g"}); w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", w.Code, w.Body.String())
+	}
+	database.First(&got, tenant.ID)
+	if got.Name != "immutable-name" || got.Group != "g" {
+		t.Fatalf("unexpected tenant: %+v", got)
 	}
 }

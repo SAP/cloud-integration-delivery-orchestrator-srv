@@ -1,0 +1,739 @@
+package topology
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+)
+
+type mem = db.TopologyMembers
+
+// ── fixtures ─────────────────────────────────────────────────────────────────
+
+func tenant(id uint, name string, node uint, labels map[string]string) TenantInfo {
+	return TenantInfo{ID: id, Name: name, Labels: labels, LifecycleState: "ready", Onboarded: true,
+		TmsExtensionState: "bootstrapped", TmsReady: true, TmsNodeID: node}
+}
+
+func env(ts ...TenantInfo) Env {
+	e := Env{Tenants: map[uint]TenantInfo{}}
+	for _, t := range ts {
+		e.Tenants[t.ID] = t
+	}
+	return e
+}
+
+func graph(routes ...[2]uint) *TmsGraph {
+	g := &TmsGraph{Nodes: map[uint]string{}}
+	for _, r := range routes {
+		g.Nodes[r[0]] = nodeLabel(r[0])
+		g.Nodes[r[1]] = nodeLabel(r[1])
+		g.Routes = append(g.Routes, Route{Source: r[0], Target: r[1]})
+	}
+	return g
+}
+
+func nodeLabel(id uint) string { return "N" + string(rune('0'+id%10)) + string(rune('0'+id/10%10)) }
+
+// chain: src(1) → mid(2) → end(3,4)
+func chainDef(mode db.TransportMode) Definition {
+	return Definition{Name: "t", TransportMode: mode, Stages: []Stage{
+		{Name: "src", Members: mem{Tenants: []string{"src-t"}}},
+		{Name: "mid", Upstream: "src", Members: mem{Tenants: []string{"mid-t"}}},
+		{Name: "end", Upstream: "mid", Members: mem{Selector: map[string]string{"tier": "prod"}}},
+	}}
+}
+
+func chainEnv() Env {
+	e := env(
+		tenant(1, "src-t", 10, nil),
+		tenant(2, "mid-t", 20, nil),
+		tenant(3, "prod-a", 30, map[string]string{"tier": "prod"}),
+		tenant(4, "prod-b", 40, map[string]string{"tier": "prod", "region": "eu"}),
+		tenant(5, "test-a", 50, map[string]string{"tier": "test"}),
+	)
+	e.Tms = graph([2]uint{10, 20}, [2]uint{20, 30}, [2]uint{20, 40})
+	return e
+}
+
+func codes(issues []Issue) []string {
+	out := make([]string, 0, len(issues))
+	for _, i := range issues {
+		out = append(out, string(i.Code))
+	}
+	return out
+}
+
+func hasCode(issues []Issue, code IssueCode) bool {
+	for _, i := range issues {
+		if i.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
+func members(p *ExecutionPlan, stage string) []string {
+	for _, s := range p.Stages {
+		if s.Name == stage {
+			return memberNames(s.Members)
+		}
+	}
+	return nil
+}
+
+func exclusion(p *ExecutionPlan, tenant string) *Exclusion {
+	for i, e := range p.Report.Excluded {
+		if e.Tenant == tenant {
+			return &p.Report.Excluded[i]
+		}
+	}
+	return nil
+}
+
+// ── Validate ─────────────────────────────────────────────────────────────────
+
+func TestValidate(t *testing.T) {
+	ok := chainDef(db.TransportModeDirect)
+	if errs := Validate(ok); len(errs) != 0 {
+		t.Fatalf("valid definition: unexpected errors %v", errs)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(d *Definition)
+		want   IssueCode
+	}{
+		{"name required", func(d *Definition) { d.Name = " " }, ErrNameRequired},
+		{"transport mode", func(d *Definition) { d.TransportMode = "FTP" }, ErrTransportMode},
+		{"no stages", func(d *Definition) { d.Stages = nil }, ErrNoStages},
+		{"stage name required", func(d *Definition) { d.Stages[2].Name = "" }, ErrStageNameRequired},
+		{"stage name duplicate", func(d *Definition) { d.Stages[2].Name = "mid" }, ErrStageNameDuplicate},
+		{"two sources (I2)", func(d *Definition) { d.Stages[1].Upstream = "" }, ErrSourceCount},
+		{"no source (I2)", func(d *Definition) { d.Stages[0].Upstream = "end" }, ErrSourceCount},
+		{"source with selector (I2)", func(d *Definition) { d.Stages[0].Members.Selector = map[string]string{"a": "b"} }, ErrSourceMembers},
+		{"source with two tenants (I2)", func(d *Definition) { d.Stages[0].Members.Tenants = []string{"src-t", "mid-t"} }, ErrSourceMembers},
+		{"source with entry (I2)", func(d *Definition) { d.Stages[0].Entry = &db.StageEntry{RequireApproval: true} }, ErrSourceGate},
+		{"upstream not found (I1)", func(d *Definition) { d.Stages[2].Upstream = "nope" }, ErrUpstreamNotFound},
+		{"self upstream (I1)", func(d *Definition) { d.Stages[2].Upstream = "end" }, ErrUpstreamCycle},
+		{"cycle (I1/I3)", func(d *Definition) {
+			d.Stages = append(d.Stages, Stage{Name: "x", Upstream: "y", Members: mem{Tenants: []string{"x-t"}}},
+				Stage{Name: "y", Upstream: "x", Members: mem{Tenants: []string{"y-t"}}})
+		}, ErrUpstreamCycle},
+		{"members empty", func(d *Definition) { d.Stages[1].Members = mem{} }, ErrMembersEmpty},
+		{"selector empty", func(d *Definition) { d.Stages[2].Members.Selector = map[string]string{} }, ErrSelectorEmpty},
+		{"selector invalid", func(d *Definition) { d.Stages[2].Members.Selector = map[string]string{"-bad": "x"} }, ErrSelectorInvalid},
+		{"tenant in exclude", func(d *Definition) { d.Stages[1].Members.Exclude = []string{"mid-t"} }, ErrTenantInExclude},
+		{"threshold invalid", func(d *Definition) { d.Stages[1].Exit = &db.StageExit{Threshold: "MOST"} }, ErrThresholdInvalid},
+		{"n without AT_LEAST_N", func(d *Definition) { d.Stages[1].Exit = &db.StageExit{Threshold: db.ThresholdAll, N: 2} }, ErrNInvalid},
+		{"AT_LEAST_N without n", func(d *Definition) { d.Stages[1].Exit = &db.StageExit{Threshold: db.ThresholdAtLeastN} }, ErrNInvalid},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := chainDef(db.TransportModeDirect)
+			c.mutate(&d)
+			errs := Validate(d)
+			if !hasCode(errs, c.want) {
+				t.Fatalf("want %s, got %v", c.want, codes(errs))
+			}
+		})
+	}
+
+	t.Run("empty exit threshold defaults to ALL", func(t *testing.T) {
+		d := chainDef(db.TransportModeDirect)
+		d.Stages[1].Exit = &db.StageExit{}
+		if errs := Validate(d); len(errs) != 0 {
+			t.Fatalf("unexpected errors %v", errs)
+		}
+	})
+}
+
+// ── Codec ────────────────────────────────────────────────────────────────────
+
+const sampleYAML = `schemaVersion: 1
+kind: DeliveryTopology
+name: commerce
+description: demo
+transportMode: TMS
+stages:
+  - name: src
+    members:
+      tenants: [src-t]
+  - name: mid
+    upstream: src
+    members:
+      tenants: [mid-t]
+    exit:
+      threshold: AT_LEAST_N
+      n: 1
+  - name: end
+    upstream: mid
+    members:
+      selector: { tier: prod }
+      exclude: [prod-b]
+    entry:
+      requireApproval: true
+`
+
+func TestCodecRoundTripKeepsHash(t *testing.T) {
+	docs, err := Decode([]byte(sampleYAML))
+	if err != nil || len(docs) != 1 || len(docs[0].Errors) != 0 || len(docs[0].Warnings) != 0 {
+		t.Fatalf("decode: err=%v docs=%+v", err, docs)
+	}
+	def := docs[0].Doc.TopologyDefinition
+	out, err := EncodeYAML(NewDocument(def))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs2, err := Decode(out)
+	if err != nil || len(docs2[0].Errors) != 0 || len(docs2[0].Warnings) != 0 {
+		t.Fatalf("re-decode: %v %+v\n%s", err, docs2, out)
+	}
+	if Hash(def) != Hash(docs2[0].Doc.TopologyDefinition) {
+		t.Fatalf("hash changed after export/import:\n%s", out)
+	}
+}
+
+func TestDecode(t *testing.T) {
+	t.Run("unknown fields are warned with their line", func(t *testing.T) {
+		y := strings.Replace(sampleYAML, "description: demo", "description: demo\nstatus: {x: 1}", 1)
+		y = strings.Replace(y, "      tenants: [mid-t]", "      tenants: [mid-t]\n      tenant: [typo]", 1)
+		y = strings.Replace(y, "  - name: end", "  - name: end\n    autoPromote: true", 1)
+		docs, err := Decode([]byte(y))
+		if err != nil || len(docs[0].Errors) != 0 {
+			t.Fatalf("err=%v errors=%+v", err, docs[0].Errors)
+		}
+		var msgs []string
+		for _, w := range docs[0].Warnings {
+			msgs = append(msgs, w.Message)
+		}
+		got := strings.Join(msgs, " | ")
+		for _, want := range []string{"field status (line 5)", "field tenant (line 15)", "field autoPromote (line 20)"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("missing %q in %s", want, got)
+			}
+		}
+		if docs[0].Doc.Stages[2].AutoPromote {
+			t.Fatal("autoPromote must not be settable from YAML")
+		}
+	})
+	t.Run("JSON input", func(t *testing.T) {
+		docs, err := Decode([]byte(`{"schemaVersion":1,"kind":"DeliveryTopology","name":"x","transportMode":"DIRECT","stages":[{"name":"s","members":{"tenants":["a"]},"foo":1}]}`))
+		if err != nil || len(docs) != 1 || len(docs[0].Errors) != 0 {
+			t.Fatalf("err=%v docs=%+v", err, docs)
+		}
+		if len(docs[0].Warnings) != 1 || docs[0].Doc.Stages[0].Members.Tenants[0] != "a" {
+			t.Fatalf("unexpected %+v", docs[0])
+		}
+	})
+	t.Run("multi-document and kind dispatch", func(t *testing.T) {
+		y := sampleYAML + "---\nschemaVersion: 1\nkind: Tenant\nname: x\nlabels: {a: b}\n---\n"
+		docs, err := Decode([]byte(y))
+		if err != nil || len(docs) != 2 {
+			t.Fatalf("want 2 docs, got %d (%v)", len(docs), err)
+		}
+		if len(docs[0].Errors) != 0 || !hasCode(docs[1].Errors, ErrKind) || len(docs[1].Warnings) != 0 {
+			t.Fatalf("unexpected %+v / %+v", docs[0], docs[1])
+		}
+	})
+	t.Run("schemaVersion must be 1", func(t *testing.T) {
+		docs, _ := Decode([]byte(strings.Replace(sampleYAML, "schemaVersion: 1", "schemaVersion: 2", 1)))
+		if !hasCode(docs[0].Errors, ErrSchemaVersion) {
+			t.Fatalf("want SCHEMA_VERSION, got %+v", docs[0].Errors)
+		}
+	})
+	t.Run("type error is a parse error", func(t *testing.T) {
+		docs, _ := Decode([]byte(strings.Replace(sampleYAML, "      n: 1", "      n: many", 1)))
+		if !hasCode(docs[0].Errors, ErrParse) {
+			t.Fatalf("want PARSE, got %+v", docs[0].Errors)
+		}
+	})
+	t.Run("invalid stream", func(t *testing.T) {
+		if _, err := Decode([]byte("a: [")); err == nil {
+			t.Fatal("want error")
+		}
+	})
+}
+
+func TestUnknownTenants(t *testing.T) {
+	docs, _ := Decode([]byte(strings.Replace(sampleYAML, "[mid-t]", "[ghost]", 1)))
+	e := chainEnv()
+	errs := UnknownTenants(docs[0].Doc.TopologyDefinition, func(n string) bool {
+		for _, t := range e.Tenants {
+			if t.Name == n {
+				return true
+			}
+		}
+		return false
+	})
+	if len(errs) != 1 || errs[0].Code != ErrTenantNotFound || errs[0].Path != "stages[1].members.tenants[0]" {
+		t.Fatalf("unexpected %+v", errs)
+	}
+}
+
+// ── Hash ─────────────────────────────────────────────────────────────────────
+
+func TestHash(t *testing.T) {
+	a := chainDef(db.TransportModeTMS)
+	a.Stages[2].Members = mem{Tenants: []string{"prod-a", "prod-b"}}
+
+	b := chainDef(db.TransportModeTMS)
+	b.Stages[2].Members = mem{Tenants: []string{"prod-b", "prod-a", "prod-b"}}
+	b.Stages[0], b.Stages[2] = b.Stages[2], b.Stages[0]
+	b.Stages[1].Exit = &db.StageExit{Threshold: db.ThresholdAll}
+	b.Stages[1].Entry = &db.StageEntry{}
+	if Hash(a) != Hash(b) {
+		t.Fatal("ordering and explicit defaults must not change the hash")
+	}
+
+	c := chainDef(db.TransportModeTMS)
+	c.Stages[2].Members = mem{Tenants: []string{"prod-a", "prod-b"}}
+	c.Description = "changed"
+	if Hash(a) == Hash(c) {
+		t.Fatal("description change must change the hash")
+	}
+	d := chainDef(db.TransportModeTMS)
+	d.Stages[2].Members = mem{Tenants: []string{"prod-a", "prod-b"}}
+	d.Stages[1].Entry = &db.StageEntry{RequireApproval: true}
+	if Hash(a) == Hash(d) {
+		t.Fatal("gate change must change the hash")
+	}
+}
+
+// ── Plan ─────────────────────────────────────────────────────────────────────
+
+func TestPlanDirectHappyPath(t *testing.T) {
+	r := Plan(chainDef(db.TransportModeDirect), chainEnv(), Origin{TopologyID: 7, TopologyName: "chain", Revision: 3})
+	if len(r.Violations) != 0 || len(r.Rejections) != 0 {
+		t.Fatalf("errors=%v rejections=%v", r.Violations, r.Rejections)
+	}
+	p := r.Plan
+	if p.PlanVersion != PlanVersion || p.Origin != (Origin{TopologyID: 7, TopologyName: "chain", Revision: 3}) {
+		t.Fatalf("unexpected header %+v", p)
+	}
+	if got := strings.Join(members(p, "end"), ","); got != "prod-a,prod-b" {
+		t.Fatalf("end members = %s", got)
+	}
+	if p.Stages[0].Role != RoleSource || p.Stages[0].Entry != nil || p.Stages[1].Exit.Threshold != db.ThresholdAll {
+		t.Fatalf("roles / effective gates wrong: %+v", p.Stages)
+	}
+	if len(r.Membership[3]) != 1 || r.Membership[3][0] != "end" {
+		t.Fatalf("membership %+v", r.Membership)
+	}
+}
+
+func TestPlanSelectorUnionAndExclude(t *testing.T) {
+	d := chainDef(db.TransportModeDirect)
+	d.Stages[2].Members = mem{
+		Tenants:  []string{"test-a"},
+		Selector: map[string]string{"tier": "prod", "region": "eu"}, // AND → prod-b only
+		Exclude:  []string{"prod-b", "prod-a"},                      // prod-a not a candidate → not recorded
+	}
+	r := Plan(d, chainEnv(), Origin{})
+	if got := strings.Join(members(r.Plan, "end"), ","); got != "test-a" {
+		t.Fatalf("end members = %s", got)
+	}
+	if e := exclusion(r.Plan, "prod-b"); e == nil || e.Cause != CauseSpecExclude {
+		t.Fatalf("prod-b should be SPEC_EXCLUDE: %+v", r.Plan.Report.Excluded)
+	}
+	if exclusion(r.Plan, "prod-a") != nil {
+		t.Fatal("prod-a was never a candidate and must not be recorded")
+	}
+}
+
+func TestPlanNotFound(t *testing.T) {
+	e := chainEnv()
+	delete(e.Tenants, 2)
+	r := Plan(chainDef(db.TransportModeDirect), e, Origin{})
+	x := exclusion(r.Plan, "mid-t")
+	if x == nil || x.Cause != CauseNotFound || x.TenantID != 0 {
+		t.Fatalf("want NOT_FOUND without tenantId, got %+v", x)
+	}
+	if !hasCode(r.Rejections, RejectStageEmpty) {
+		t.Fatalf("mid stage is empty → STAGE_EMPTY, got %v", codes(r.Rejections))
+	}
+}
+
+func TestPlanNotReady(t *testing.T) {
+	e := chainEnv()
+	t3 := e.Tenants[3]
+	t3.TmsReady, t3.TmsExtensionState, t3.TmsBlockingReason = false, "node_confirmed", "PIR_KEY_CHANGED"
+	e.Tenants[3] = t3
+	t4 := e.Tenants[4]
+	t4.Onboarded, t4.LifecycleState = false, "configured"
+	e.Tenants[4] = t4
+
+	direct := Plan(chainDef(db.TransportModeDirect), e, Origin{})
+	if got := strings.Join(members(direct.Plan, "end"), ","); got != "prod-a" {
+		t.Fatalf("DIRECT ignores TMS readiness; end = %s", got)
+	}
+	if x := exclusion(direct.Plan, "prod-b"); x == nil || x.Cause != CauseNotReady || !strings.Contains(x.Detail, "lifecycleState=configured") {
+		t.Fatalf("prod-b: %+v", x)
+	}
+
+	tms := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+	x := exclusion(tms.Plan, "prod-a")
+	if x == nil || x.Cause != CauseNotReady || !strings.Contains(x.Detail, "tmsExtensionState=node_confirmed") || !strings.Contains(x.Detail, "PIR_KEY_CHANGED") {
+		t.Fatalf("prod-a: %+v", x)
+	}
+	if !hasCode(tms.Rejections, RejectStageEmpty) {
+		t.Fatalf("end stage empty in TMS mode, got %v", codes(tms.Rejections))
+	}
+}
+
+func TestPlanReachability(t *testing.T) {
+	t.Run("R1 no node bound", func(t *testing.T) {
+		e := chainEnv()
+		t3 := e.Tenants[3]
+		t3.TmsNodeID = 0
+		e.Tenants[3] = t3
+		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		if x := exclusion(r.Plan, "prod-a"); x == nil || x.Cause != CauseUnreachable {
+			t.Fatalf("%+v", r.Plan.Report.Excluded)
+		}
+	})
+	t.Run("R1 node missing in cTMS", func(t *testing.T) {
+		e := chainEnv()
+		t3 := e.Tenants[3]
+		t3.TmsNodeID = 99
+		e.Tenants[3] = t3
+		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		if x := exclusion(r.Plan, "prod-a"); x == nil || !strings.Contains(x.Detail, "does not exist") {
+			t.Fatalf("%+v", x)
+		}
+	})
+	t.Run("R2 missing route", func(t *testing.T) {
+		e := chainEnv()
+		e.Tms = graph([2]uint{10, 20}, [2]uint{20, 30})
+		e.Tms.Nodes[40] = "N40"
+		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		x := exclusion(r.Plan, "prod-b")
+		if x == nil || x.Cause != CauseUnreachable || !strings.Contains(x.Detail, "mid-t") {
+			t.Fatalf("%+v", x)
+		}
+		if got := strings.Join(members(r.Plan, "end"), ","); got != "prod-a" {
+			t.Fatalf("end = %s", got)
+		}
+	})
+	t.Run("R2 cascades when upstream member is excluded", func(t *testing.T) {
+		e := chainEnv()
+		t2 := e.Tenants[2]
+		t2.Onboarded = false
+		e.Tenants[2] = t2
+		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		for _, n := range []string{"prod-a", "prod-b"} {
+			if x := exclusion(r.Plan, n); x == nil || x.Cause != CauseUnreachable {
+				t.Fatalf("%s should be unreachable: %+v", n, r.Plan.Report.Excluded)
+			}
+		}
+	})
+	t.Run("R3 cTMS unreadable", func(t *testing.T) {
+		e := chainEnv()
+		e.Tms, e.TmsUnavailable = nil, "CENTRAL_TMS_NOT_LOADED"
+		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		if !hasCode(r.Rejections, RejectTmsUnreadable) || len(r.Plan.Report.Warnings) != 0 {
+			t.Fatalf("R3 is a rejection only: rejections=%v warnings=%v", codes(r.Rejections), codes(r.Plan.Report.Warnings))
+		}
+		if !strings.Contains(r.Rejections[0].Message, "CENTRAL_TMS_NOT_LOADED") {
+			t.Fatalf("reason missing: %s", r.Rejections[0].Message)
+		}
+	})
+	t.Run("DIRECT mode ignores routes", func(t *testing.T) {
+		e := chainEnv()
+		e.Tms = nil
+		r := Plan(chainDef(db.TransportModeDirect), e, Origin{})
+		if len(r.Rejections) != 0 {
+			t.Fatalf("%v", codes(r.Rejections))
+		}
+	})
+}
+
+func TestPlanRouteWarnings(t *testing.T) {
+	t.Run("W1 route to node outside topology", func(t *testing.T) {
+		e := chainEnv()
+		e.Tms.Routes = append(e.Tms.Routes, Route{Source: 30, Target: 77})
+		e.Tms.Nodes[77] = "outside"
+		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		if !hasCode(r.Plan.Report.Warnings, WarnW1) {
+			t.Fatalf("%v", codes(r.Plan.Report.Warnings))
+		}
+	})
+	t.Run("W2 cross-stage route", func(t *testing.T) {
+		e := chainEnv()
+		e.Tms.Routes = append(e.Tms.Routes, Route{Source: 10, Target: 30})
+		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		var w *Issue
+		for i := range r.Plan.Report.Warnings {
+			if r.Plan.Report.Warnings[i].Code == WarnW2 {
+				w = &r.Plan.Report.Warnings[i]
+			}
+		}
+		if w == nil || w.Stage != "end" || strings.Join(w.Tenants, ",") != "prod-a" {
+			t.Fatalf("%+v", r.Plan.Report.Warnings)
+		}
+	})
+	t.Run("W3 partial route coverage with non-ALL upstream threshold", func(t *testing.T) {
+		d := Definition{Name: "w3", TransportMode: db.TransportModeTMS, Stages: []Stage{
+			{Name: "src", Members: mem{Tenants: []string{"src-t"}}},
+			{Name: "mid", Upstream: "src", Members: mem{Tenants: []string{"mid-t", "test-a"}}, Exit: &db.StageExit{Threshold: db.ThresholdAny}},
+			{Name: "end", Upstream: "mid", Members: mem{Tenants: []string{"prod-a"}}},
+		}}
+		e := chainEnv()
+		e.Tms = graph([2]uint{10, 20}, [2]uint{10, 50}, [2]uint{20, 30})
+		r := Plan(d, e, Origin{})
+		if !hasCode(r.Plan.Report.Warnings, WarnW3) {
+			t.Fatalf("%v", codes(r.Plan.Report.Warnings))
+		}
+		d.Stages[1].Exit = nil // ALL → no W3
+		if hasCode(Plan(d, e, Origin{}).Plan.Report.Warnings, WarnW3) {
+			t.Fatal("W3 must not fire when upstream threshold is ALL")
+		}
+	})
+}
+
+func TestPlanRejectionsAndGateWarnings(t *testing.T) {
+	t.Run("source unavailable", func(t *testing.T) {
+		e := chainEnv()
+		t1 := e.Tenants[1]
+		t1.Onboarded = false
+		e.Tenants[1] = t1
+		if r := Plan(chainDef(db.TransportModeDirect), e, Origin{}); !hasCode(r.Rejections, RejectSourceUnavailable) {
+			t.Fatalf("%v", codes(r.Rejections))
+		}
+	})
+	t.Run("below n", func(t *testing.T) {
+		d := chainDef(db.TransportModeDirect)
+		d.Stages[1].Exit = &db.StageExit{Threshold: db.ThresholdAtLeastN, N: 2}
+		r := Plan(d, chainEnv(), Origin{})
+		if !hasCode(r.Rejections, RejectStageBelowN) || r.Rejections[0].Stage != "mid" {
+			t.Fatalf("rejections=%+v", r.Rejections)
+		}
+	})
+	t.Run("terminal stage: n has no effect, only a warning", func(t *testing.T) {
+		d := chainDef(db.TransportModeDirect)
+		d.Stages[2].Exit = &db.StageExit{Threshold: db.ThresholdAtLeastN, N: 3}
+		r := Plan(d, chainEnv(), Origin{})
+		if hasCode(r.Rejections, RejectStageBelowN) || !hasCode(r.Plan.Report.Warnings, WarnExitOnTerminal) {
+			t.Fatalf("rejections=%v warnings=%v", codes(r.Rejections), codes(r.Plan.Report.Warnings))
+		}
+	})
+	t.Run("satisfied thresholds are not rejected", func(t *testing.T) {
+		for _, exit := range []*db.StageExit{{Threshold: db.ThresholdAny}, {Threshold: db.ThresholdAtLeastN, N: 1}} {
+			d := chainDef(db.TransportModeDirect)
+			d.Stages[1].Exit = exit
+			if r := Plan(d, chainEnv(), Origin{}); len(r.Rejections) != 0 {
+				t.Fatalf("%v: %v", exit.Threshold, codes(r.Rejections))
+			}
+		}
+	})
+	t.Run("selector matches nothing", func(t *testing.T) {
+		d := chainDef(db.TransportModeDirect)
+		d.Stages[2].Members.Selector = map[string]string{"tier": "nope"}
+		r := Plan(d, chainEnv(), Origin{})
+		if !hasCode(r.Plan.Report.Warnings, WarnSelectorNoMatch) || !hasCode(r.Rejections, RejectStageEmpty) {
+			t.Fatalf("warnings=%v rejections=%v", codes(r.Plan.Report.Warnings), codes(r.Rejections))
+		}
+	})
+}
+
+func TestPlanI4(t *testing.T) {
+	d := chainDef(db.TransportModeDirect)
+	d.Stages[1].Members = mem{Tenants: []string{"mid-t", "prod-a"}}
+	r := Plan(d, chainEnv(), Origin{})
+	if !hasCode(r.Violations, ErrTenantInManyStages) || r.Plan == nil {
+		t.Fatalf("violations=%v plan=%v", codes(r.Violations), r.Plan != nil)
+	}
+	if len(r.Membership[3]) != 2 {
+		t.Fatalf("membership %+v", r.Membership)
+	}
+}
+
+func TestPlanInvalidDefinitionHasNoPlan(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(d *Definition)
+		want   IssueCode
+	}{
+		{"malformed tree", func(d *Definition) { d.Stages[1].Upstream = "" }, ErrSourceCount},
+		{"invalid threshold", func(d *Definition) { d.Stages[1].Exit = &db.StageExit{Threshold: "MOST"} }, ErrThresholdInvalid},
+		{"tenant in exclude", func(d *Definition) { d.Stages[1].Members.Exclude = []string{"mid-t"} }, ErrTenantInExclude},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			d := chainDef(db.TransportModeDirect)
+			c.mutate(&d)
+			r := Plan(d, chainEnv(), Origin{})
+			if r.Plan != nil || !hasCode(r.Violations, c.want) {
+				t.Fatalf("plan=%v errors=%v", r.Plan, codes(r.Violations))
+			}
+		})
+	}
+}
+
+// ── Diff ─────────────────────────────────────────────────────────────────────
+
+func TestDiff(t *testing.T) {
+	e := chainEnv()
+	a := Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan
+
+	d := chainDef(db.TransportModeDirect)
+	d.Description = "only description"
+	if ch := Diff(a, Plan(d, e, Origin{Revision: 9}).Plan); len(ch) != 0 {
+		t.Fatalf("description/revision must not produce changes: %+v", ch)
+	}
+
+	d = chainDef(db.TransportModeDirect)
+	d.Stages[2].Members.Selector = map[string]string{"tier": "test"} // prod-a, prod-b → test-a
+	d.Stages[1].Entry = &db.StageEntry{RequireApproval: true}
+	d.Stages = append(d.Stages, Stage{Name: "extra", Upstream: "mid", Members: mem{Tenants: []string{"prod-a"}}})
+	ch := Diff(a, Plan(d, e, Origin{}).Plan)
+	got := map[string]bool{}
+	for _, c := range ch {
+		got[string(c.Kind)+":"+c.Stage] = true
+	}
+	for _, want := range []string{string(ChangeEntry) + ":mid", string(ChangeMembersAdded) + ":end", string(ChangeMembersLeft) + ":end", string(ChangeStageAdded) + ":extra"} {
+		if !got[want] {
+			t.Fatalf("missing %s in %+v", want, ch)
+		}
+	}
+
+	if ch := Diff(nil, a); len(ch) != 3 || ch[0].Kind != ChangeStageAdded {
+		t.Fatalf("nil base: %+v", ch)
+	}
+}
+
+func changeKeys(ch []PlanChange) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range ch {
+		out[string(c.Kind)+":"+c.Stage] = true
+	}
+	return out
+}
+
+func TestDiffKinds(t *testing.T) {
+	e := chainEnv()
+	base := Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan
+
+	t.Run("transport mode", func(t *testing.T) {
+		ch := Diff(base, Plan(chainDef(db.TransportModeTMS), e, Origin{}).Plan)
+		if !changeKeys(ch)[string(ChangeTransportMode)+":"] {
+			t.Fatalf("%+v", ch)
+		}
+	})
+	t.Run("source tenant, same stage name", func(t *testing.T) {
+		d := chainDef(db.TransportModeDirect)
+		d.Stages[0].Members.Tenants = []string{"test-a"}
+		ch := Diff(base, Plan(d, e, Origin{}).Plan)
+		if len(ch) != 1 || ch[0].Kind != ChangeSourceTenant || ch[0].From != "src-t" || ch[0].To != "test-a" {
+			t.Fatalf("want exactly one source change, got %+v", ch)
+		}
+	})
+	t.Run("source tenant, renamed source stage", func(t *testing.T) {
+		d := chainDef(db.TransportModeDirect)
+		d.Stages[0] = Stage{Name: "origin", Members: mem{Tenants: []string{"test-a"}}}
+		d.Stages[1].Upstream = "origin"
+		got := changeKeys(Diff(base, Plan(d, e, Origin{}).Plan))
+		for _, want := range []string{string(ChangeSourceTenant) + ":origin", string(ChangeStageRemoved) + ":src",
+			string(ChangeStageAdded) + ":origin", string(ChangeUpstream) + ":mid"} {
+			if !got[want] {
+				t.Fatalf("missing %s in %v", want, got)
+			}
+		}
+	})
+	t.Run("source tenant becomes unavailable", func(t *testing.T) {
+		unready := chainEnv()
+		src := unready.Tenants[1]
+		src.Onboarded = false
+		unready.Tenants[1] = src
+		ch := Diff(base, Plan(chainDef(db.TransportModeDirect), unready, Origin{}).Plan)
+		if len(ch) != 1 || ch[0].Kind != ChangeMembersLeft || ch[0].Stage != "src" {
+			t.Fatalf("the source member leaving must be reported: %+v", ch)
+		}
+	})
+	t.Run("upstream, exit and removed stage", func(t *testing.T) {
+		d := chainDef(db.TransportModeDirect)
+		d.Stages[2].Upstream = "src"
+		d.Stages[1].Exit = &db.StageExit{Threshold: db.ThresholdAny}
+		got := changeKeys(Diff(base, Plan(d, e, Origin{}).Plan))
+		if !got[string(ChangeUpstream)+":end"] || !got[string(ChangeExit)+":mid"] {
+			t.Fatalf("%v", got)
+		}
+		d = chainDef(db.TransportModeDirect)
+		d.Stages = d.Stages[:2]
+		if got := changeKeys(Diff(base, Plan(d, e, Origin{}).Plan)); !got[string(ChangeStageRemoved)+":end"] {
+			t.Fatalf("%v", got)
+		}
+	})
+}
+
+func TestPlanFanOutOrder(t *testing.T) {
+	d := Definition{Name: "fan", TransportMode: db.TransportModeDirect, Stages: []Stage{
+		{Name: "c", Upstream: "a", Members: mem{Tenants: []string{"prod-b"}}},
+		{Name: "src", Members: mem{Tenants: []string{"src-t"}}},
+		{Name: "a", Upstream: "src", Members: mem{Tenants: []string{"mid-t"}}},
+		{Name: "b", Upstream: "src", Members: mem{Tenants: []string{"prod-a"}}},
+	}}
+	r := Plan(d, chainEnv(), Origin{})
+	var names []string
+	for _, s := range r.Plan.Stages {
+		names = append(names, s.Name)
+	}
+	if got := strings.Join(names, ","); got != "src,a,b,c" {
+		t.Fatalf("want parents first, siblings in definition order: %s", got)
+	}
+}
+
+func TestPlanNoRouteWarningsForDirectUpstreamRoutes(t *testing.T) {
+	r := Plan(chainDef(db.TransportModeTMS), chainEnv(), Origin{})
+	if hasCode(r.Plan.Report.Warnings, WarnW1) || hasCode(r.Plan.Report.Warnings, WarnW2) {
+		t.Fatalf("%v", codes(r.Plan.Report.Warnings))
+	}
+}
+
+func TestHashSensitiveToMembersAndN(t *testing.T) {
+	base := Hash(chainDef(db.TransportModeDirect))
+	for name, mutate := range map[string]func(d *Definition){
+		"selector": func(d *Definition) { d.Stages[2].Members.Selector = map[string]string{"tier": "test"} },
+		"exclude":  func(d *Definition) { d.Stages[2].Members.Exclude = []string{"prod-b"} },
+		"n": func(d *Definition) {
+			d.Stages[1].Exit = &db.StageExit{Threshold: db.ThresholdAtLeastN, N: 2}
+		},
+	} {
+		d := chainDef(db.TransportModeDirect)
+		mutate(&d)
+		if Hash(d) == base {
+			t.Fatalf("%s change must change the hash", name)
+		}
+	}
+}
+
+func TestUnknownTenantsInExclude(t *testing.T) {
+	docs, _ := Decode([]byte(strings.Replace(sampleYAML, "[prod-b]", "[ghost]", 1)))
+	errs := UnknownTenants(docs[0].Doc.TopologyDefinition, func(n string) bool { return n != "ghost" })
+	if len(errs) != 1 || errs[0].Path != "stages[2].members.exclude[0]" {
+		t.Fatalf("unexpected %+v", errs)
+	}
+}
+
+// ── Labels ───────────────────────────────────────────────────────────────────
+
+func TestValidateLabels(t *testing.T) {
+	good := map[string]string{"tier": "prod", "a.b_c-d": "", "x": "1.2"}
+	if err := ValidateLabels(good); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []map[string]string{
+		{"": "x"}, {"-a": "x"}, {"a-": "x"}, {"a b": "x"}, {"k": "-v"}, {"k": "v/w"},
+		{strings.Repeat("a", 64): "x"}, {"k": strings.Repeat("v", 64)},
+	} {
+		if err := ValidateLabels(bad); err == nil {
+			t.Fatalf("expected error for %v", bad)
+		}
+	}
+	if !MatchSelector(map[string]string{"a": "1"}, map[string]string{"a": "1", "b": "2"}) ||
+		MatchSelector(map[string]string{"a": "1", "b": "3"}, map[string]string{"a": "1", "b": "2"}) ||
+		MatchSelector(map[string]string{}, map[string]string{"a": "1"}) {
+		t.Fatal("selector matching")
+	}
+}

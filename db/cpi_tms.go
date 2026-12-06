@@ -80,7 +80,12 @@ type CpiTenant struct {
 	UpdatedBy string
 
 	// Group is an informal tag for grouping tenants (e.g. "prod", "ctest", "ep").
+	// Only read by the delivery flow view; independent of Labels (RFC 032 D30).
 	Group string
+
+	// Labels are free-form key/value pairs matched by topology stage selectors
+	// (RFC 032 D7). Written only through the label apply endpoint; nil means none.
+	Labels map[string]string `gorm:"serializer:json"`
 
 	// ── CF Identity ─────────────────────────────────────────────────────────────────
 

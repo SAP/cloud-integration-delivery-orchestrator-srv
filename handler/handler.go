@@ -156,6 +156,10 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 		tenantRead.GET("/cpiTenant", h.GetCpiTenants)
 		tenantRead.GET("/cpiTenant/:id", h.GetCpiTenant)
 		tenantRead.GET("/cpiTenant/counts", h.CpiTenantCounts)
+
+		// RFC 032 P1: tenant labels and topology membership
+		tenantRead.GET("/cpiTenant/labels", h.GetLabelUsage)
+		tenantRead.GET("/cpiTenant/:id/topologies", h.GetTenantTopologies)
 	}
 
 	// --- CpiTenant.Manage ---
@@ -192,6 +196,11 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 
 		// RFC 013 Phase 4: CAS-based TR generation
 		tenantManage.POST("/cpiTenant/:id/generateTR", h.HandleGenTR)
+
+		// RFC 032 P1: editing labels can move a tenant into a stage, so it also
+		// requires DeliveryRule.Manage (D8).
+		tenantManage.POST("/cpiTenant/:id/labels/plan", requireScope("DeliveryRule.Manage"), h.PlanTenantLabels)
+		tenantManage.PUT("/cpiTenant/:id/labels", requireScope("DeliveryRule.Manage"), h.ApplyTenantLabels)
 	}
 
 	// --- DeliveryRule.Read ---
@@ -202,6 +211,13 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 		ruleRead.GET("/deliveryRule/:id", h.GetDeliveryRule)
 		ruleRead.GET("/deliveryRule/counts", h.DeliveryRuleCounts)
 		ruleRead.POST("/deliveryRule/ruleCheck", h.RuleCheck)
+
+		// RFC 032 P1: delivery topologies
+		ruleRead.GET("/deliveryTopology", h.ListTopologies)
+		ruleRead.GET("/deliveryTopology/:id", h.GetTopology)
+		ruleRead.GET("/deliveryTopology/:id/revisions", h.ListTopologyRevisions)
+		ruleRead.GET("/deliveryTopology/:id/revisions/:rev", h.GetTopologyRevision)
+		ruleRead.GET("/deliveryTopology/:id/export", h.ExportTopology)
 	}
 
 	// --- DeliveryRule.Manage ---
@@ -210,6 +226,10 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 	{
 		ruleManage.POST("/deliveryRule", h.UpsertDeliveryRule)
 		ruleManage.DELETE("/deliveryRule/:id", h.DeleteDeliveryRule)
+
+		ruleManage.POST("/deliveryTopology", h.CreateTopology)
+		ruleManage.PUT("/deliveryTopology/:id", h.UpdateTopology)
+		ruleManage.DELETE("/deliveryTopology/:id", h.DeleteTopology)
 	}
 
 	// --- DeliveryRequest.Read ---

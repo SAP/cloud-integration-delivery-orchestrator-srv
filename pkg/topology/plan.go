@@ -1,0 +1,594 @@
+package topology
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+)
+
+// TenantInfo is the environment snapshot of one existing tenant.
+type TenantInfo struct {
+	ID                uint
+	Name              string
+	Labels            map[string]string
+	LifecycleState    string
+	Onboarded         bool
+	TmsExtensionState string
+	TmsBlockingReason string
+	TmsReady          bool
+	TmsNodeID         uint
+}
+
+// TmsGraph is the Central TMS node / route snapshot.
+type TmsGraph struct {
+	Nodes  map[uint]string // node ID → node name
+	Routes []Route
+}
+
+type Route struct {
+	Source uint
+	Target uint
+}
+
+// Env is the environment a definition is resolved against.
+type Env struct {
+	Tenants map[uint]TenantInfo // existing (non-deleted) tenants
+	// Tms is nil when the TMS graph was not collected or could not be read.
+	Tms *TmsGraph
+	// TmsUnavailable is the reason code when the TMS graph could not be read (R3),
+	// e.g. CENTRAL_TMS_NOT_CONFIGURED, CENTRAL_TMS_NOT_LOADED, TMS_READ_FAILED.
+	TmsUnavailable       string
+	TmsUnavailableDetail string
+}
+
+type Origin struct {
+	TopologyID   uint      `json:"topologyId"`
+	TopologyName string    `json:"topologyName"`
+	Revision     int       `json:"revision"`
+	GeneratedAt  time.Time `json:"generatedAt"`
+}
+
+// ExecutionPlan is the output of plan (02 §2.4).
+type ExecutionPlan struct {
+	PlanVersion   int              `json:"planVersion"`
+	Origin        Origin           `json:"origin"`
+	TransportMode db.TransportMode `json:"transportMode"`
+	Stages        []PlanStage      `json:"stages"`
+	Report        Report           `json:"report"`
+}
+
+// Role distinguishes the source stage from the other stages in a plan.
+type Role string
+
+const (
+	RoleSource Role = "SOURCE"
+	RoleStage  Role = "STAGE"
+)
+
+type PlanStage struct {
+	Name     string         `json:"name"`
+	Role     Role           `json:"role"`
+	Upstream string         `json:"upstream,omitempty"`
+	Entry    *db.StageEntry `json:"entry,omitempty"`
+	Exit     *db.StageExit  `json:"exit,omitempty"`
+	Members  []PlanMember   `json:"members"`
+}
+
+type PlanMember struct {
+	TenantID uint   `json:"tenantId"`
+	Tenant   string `json:"tenant"`
+}
+
+type Report struct {
+	Excluded []Exclusion `json:"excluded,omitempty"`
+	Warnings []Issue     `json:"warnings,omitempty"`
+}
+
+// Cause is why a matched tenant is not a plan member (02 §2.4).
+type Cause string
+
+const (
+	CauseSpecExclude Cause = "SPEC_EXCLUDE"
+	CauseNotReady    Cause = "NOT_READY"
+	CauseUnreachable Cause = "UNREACHABLE"
+	CauseNotFound    Cause = "NOT_FOUND"
+)
+
+type Exclusion struct {
+	Stage    string `json:"stage"`
+	TenantID uint   `json:"tenantId,omitempty"` // absent for NOT_FOUND
+	Tenant   string `json:"tenant"`
+	Cause    Cause  `json:"cause"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+// PlanResult separates what blocks what: Violations block topology apply (and
+// label apply for I4), Rejections block DR creation, Plan.Report informs.
+// The slices are never nil, so they serialise as [] in API responses.
+type PlanResult struct {
+	// Plan is nil when the definition fails Validate.
+	Plan *ExecutionPlan `json:"plan"`
+	// Violations of the structural rules (02 §2.2): the Validate errors (Plan
+	// is nil) or the I4 violations found while resolving membership.
+	Violations []Issue `json:"violations"`
+	Rejections []Issue `json:"rejections"`
+	// Membership maps each matched tenant (after exclude, before readiness
+	// filtering) to the stage(s) it falls into; more than one stage violates I4.
+	Membership map[uint][]string `json:"-"`
+}
+
+// Plan resolves def, as the revision identified by origin, against env and
+// produces the execution plan, the I4 violations and the DR-creation rejection
+// conditions. origin is required by the execution plan (02 §2.4) and written
+// as given. A definition that fails Validate has no well-defined meaning, so
+// it is not planned.
+func Plan(def Definition, env Env, origin Origin) PlanResult {
+	if errs := Validate(def); len(errs) > 0 {
+		return PlanResult{Violations: errs, Rejections: []Issue{}, Membership: map[uint][]string{}}
+	}
+	p := newPlanner(def, env, origin)
+	p.resolveCandidates()       // 1. (tenants ∪ selector) − exclude, then I4
+	p.filterReadyAndReachable() // 2. readiness, then R1–R3
+	p.routeWarnings()           // 3. W1–W3
+	p.buildStages()             // 4. plan stages, gate warnings, rejections
+	return p.out
+}
+
+// planner carries the intermediate state of one Plan call and writes its
+// findings straight into out. Stages are always visited in ord (parents
+// first), so a stage's upstream is resolved before it.
+type planner struct {
+	def          Definition
+	env          Env
+	ord          []int
+	stageByName  map[string]int  // stage name → index in def.Stages
+	tenantByName map[string]uint // tenant name → ID
+
+	candidates map[int][]uint // stage index → matched tenants after exclude, before readiness
+	remaining  map[int][]uint // stage index → plan members
+
+	out PlanResult
+}
+
+func newPlanner(def Definition, env Env, origin Origin) *planner {
+	p := &planner{
+		def: def, env: env, ord: order(def),
+		stageByName:  make(map[string]int, len(def.Stages)),
+		tenantByName: make(map[string]uint, len(env.Tenants)),
+		candidates:   make(map[int][]uint, len(def.Stages)),
+		remaining:    make(map[int][]uint, len(def.Stages)),
+		out: PlanResult{
+			Plan:       &ExecutionPlan{PlanVersion: PlanVersion, Origin: origin, TransportMode: def.TransportMode},
+			Violations: []Issue{},
+			Rejections: []Issue{},
+			Membership: map[uint][]string{},
+		},
+	}
+	for i, s := range def.Stages {
+		p.stageByName[s.Name] = i
+	}
+	for id, t := range env.Tenants {
+		p.tenantByName[t.Name] = id
+	}
+	return p
+}
+
+// order returns stage indexes parents-first: BFS from the source, siblings in
+// definition order. def must have passed Validate, which guarantees a tree
+// rooted at a single source.
+func order(def Definition) []int {
+	var out []int
+	children := make(map[string][]int)
+	for i, s := range def.Stages {
+		if s.Upstream == "" {
+			out = append(out, i)
+		} else {
+			children[s.Upstream] = append(children[s.Upstream], i)
+		}
+	}
+	for q := 0; q < len(out); q++ {
+		out = append(out, children[def.Stages[out[q]].Name]...)
+	}
+	return out
+}
+
+// checksRoutes reports whether R1/R2 and W1–W3 apply: a TMS topology whose
+// cTMS graph could be read.
+func (p *planner) checksRoutes() bool {
+	return p.def.TransportMode == db.TransportModeTMS && p.env.Tms != nil
+}
+
+func (p *planner) warn(code IssueCode, stage string, tenants []string, msg string) {
+	r := &p.out.Plan.Report
+	r.Warnings = append(r.Warnings, Issue{Code: code, Stage: stage, Tenants: tenants, Message: msg})
+}
+
+func (p *planner) reject(code IssueCode, stage, msg string) {
+	p.out.Rejections = append(p.out.Rejections, Issue{Code: code, Stage: stage, Message: msg})
+}
+
+func (p *planner) violation(code IssueCode, tenants []string, msg string) {
+	p.out.Violations = append(p.out.Violations, Issue{Code: code, Tenants: tenants, Message: msg})
+}
+
+// exclude records why a tenant is not a member of stage. id is 0 for NOT_FOUND.
+func (p *planner) exclude(stage string, id uint, name string, cause Cause, detail string) {
+	r := &p.out.Plan.Report
+	r.Excluded = append(r.Excluded, Exclusion{Stage: stage, TenantID: id, Tenant: name, Cause: cause, Detail: detail})
+}
+
+func (p *planner) name(id uint) string { return p.env.Tenants[id].Name }
+
+// ── 1. candidates ────────────────────────────────────────────────────────────
+
+func (p *planner) resolveCandidates() {
+	for _, i := range p.ord {
+		s := p.def.Stages[i]
+		p.candidates[i] = p.stageCandidates(s)
+		for _, id := range p.candidates[i] {
+			p.out.Membership[id] = append(p.out.Membership[id], s.Name)
+		}
+	}
+	for _, id := range sortedKeys(p.out.Membership) {
+		if stages := p.out.Membership[id]; len(stages) > 1 {
+			p.violation(ErrTenantInManyStages, []string{p.name(id)},
+				fmt.Sprintf("tenant %q falls into more than one stage: %s", p.name(id), strings.Join(stages, ", ")))
+		}
+	}
+}
+
+// stageCandidates returns (tenants ∪ selector matches) − exclude: explicit
+// tenants first, then selector matches by name. Unknown names in tenants are
+// NOT_FOUND; unknown names in exclude and excludes that match nothing are ignored.
+func (p *planner) stageCandidates(s Stage) []uint {
+	var out []uint
+	in := map[uint]bool{}
+	add := func(id uint) {
+		if !in[id] {
+			in[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, name := range dedupe(s.Members.Tenants) {
+		if id, ok := p.tenantByName[name]; ok {
+			add(id)
+		} else {
+			p.exclude(s.Name, 0, name, CauseNotFound, "tenant does not exist")
+		}
+	}
+	if len(s.Members.Selector) > 0 {
+		matched := 0
+		for _, t := range sortedTenants(p.env) {
+			if MatchSelector(s.Members.Selector, t.Labels) {
+				matched++
+				add(t.ID)
+			}
+		}
+		if matched == 0 {
+			p.warn(WarnSelectorNoMatch, s.Name, nil, fmt.Sprintf("selector %s matches no tenant", formatSelector(s.Members.Selector)))
+		}
+	}
+	excluded := map[uint]bool{}
+	for _, name := range dedupe(s.Members.Exclude) {
+		if id, ok := p.tenantByName[name]; ok && in[id] {
+			excluded[id] = true
+			p.exclude(s.Name, id, name, CauseSpecExclude, "listed in members.exclude")
+		}
+	}
+	kept := make([]uint, 0, len(out))
+	for _, id := range out {
+		if !excluded[id] {
+			kept = append(kept, id)
+		}
+	}
+	return kept
+}
+
+// ── 2. readiness and reachability ────────────────────────────────────────────
+
+func (p *planner) filterReadyAndReachable() {
+	if p.def.TransportMode == db.TransportModeTMS && p.env.Tms == nil {
+		msg := "cannot verify TMS reachability: " + p.env.TmsUnavailable
+		if p.env.TmsUnavailableDetail != "" {
+			msg += " (" + p.env.TmsUnavailableDetail + ")"
+		}
+		p.reject(RejectTmsUnreadable, "", msg)
+	}
+	for _, i := range p.ord {
+		s := p.def.Stages[i]
+		var upstream []uint // remaining members of the upstream stage; nil for the source
+		if s.Upstream != "" {
+			upstream = p.remaining[p.stageByName[s.Upstream]]
+		}
+		for _, id := range p.candidates[i] {
+			if cause, detail := p.blocked(s, id, upstream); cause != "" {
+				p.exclude(s.Name, id, p.name(id), cause, detail)
+				continue
+			}
+			p.remaining[i] = append(p.remaining[i], id)
+		}
+	}
+}
+
+// blocked returns why tenant id cannot be a member of s, or "" when it can.
+// Readiness: DIRECT needs onboarded, TMS needs onboarded + TMS ready. When the
+// cTMS graph is available: R1 the tenant's node exists, R2 a direct route from
+// a remaining member of the upstream stage (03 §6.1).
+func (p *planner) blocked(s Stage, id uint, upstream []uint) (Cause, string) {
+	t := p.env.Tenants[id]
+	if detail, ok := readiness(t, p.def.TransportMode); !ok {
+		return CauseNotReady, detail
+	}
+	if !p.checksRoutes() {
+		return "", ""
+	}
+	if t.TmsNodeID == 0 {
+		return CauseUnreachable, "no TMS node is bound to the tenant"
+	}
+	if _, ok := p.env.Tms.Nodes[t.TmsNodeID]; !ok {
+		return CauseUnreachable, fmt.Sprintf("TMS node %d does not exist in Central TMS", t.TmsNodeID)
+	}
+	if s.Upstream == "" || p.routeFromAny(upstream, t.TmsNodeID) {
+		return "", ""
+	}
+	from := "the upstream stage (no remaining members)"
+	if len(upstream) > 0 {
+		names := make([]string, 0, len(upstream))
+		for _, uid := range upstream {
+			names = append(names, p.name(uid))
+		}
+		from = strings.Join(names, " / ")
+	}
+	return CauseUnreachable, fmt.Sprintf("missing route from %s to TMS node %s", from, p.env.Tms.Nodes[t.TmsNodeID])
+}
+
+func readiness(t TenantInfo, mode db.TransportMode) (string, bool) {
+	if !t.Onboarded {
+		return fmt.Sprintf("tenant is not onboarded (lifecycleState=%s)", t.LifecycleState), false
+	}
+	if mode == db.TransportModeTMS && !t.TmsReady {
+		d := fmt.Sprintf("TMS extension is not ready (tmsExtensionState=%s", t.TmsExtensionState)
+		if t.TmsBlockingReason != "" {
+			d += ", reason=" + t.TmsBlockingReason
+		}
+		return d + ")", false
+	}
+	return "", true
+}
+
+// routeFromAny reports whether a direct route leads from the node of any of
+// the given tenants to target.
+func (p *planner) routeFromAny(tenants []uint, target uint) bool {
+	sources := make(map[uint]bool, len(tenants))
+	for _, id := range tenants {
+		sources[p.env.Tenants[id].TmsNodeID] = true
+	}
+	for _, r := range p.env.Tms.Routes {
+		if r.Target == target && sources[r.Source] {
+			return true
+		}
+	}
+	return false
+}
+
+// ── 3. route warnings W1–W3 (03 §6.1) ────────────────────────────────────────
+
+func (p *planner) routeWarnings() {
+	if !p.checksRoutes() {
+		return
+	}
+	// Nodes inside the topology: those of every matched tenant, ready or not.
+	nodeStage := map[uint]int{}
+	for _, i := range p.ord {
+		for _, id := range p.candidates[i] {
+			if n := p.env.Tenants[id].TmsNodeID; n != 0 {
+				nodeStage[n] = i
+			}
+		}
+	}
+	for _, i := range p.ord {
+		p.warnW1(i, nodeStage)
+		if p.def.Stages[i].Upstream != "" {
+			p.warnW2(i, nodeStage)
+			p.warnW3(i)
+		}
+	}
+}
+
+// warnW1: a member's node has routes to nodes outside the topology, where TRs
+// accumulate unseen.
+func (p *planner) warnW1(i int, nodeStage map[uint]int) {
+	var tenants, targets []string
+	for _, id := range p.remaining[i] {
+		hit := false
+		for _, r := range p.env.Tms.Routes {
+			if r.Source != p.env.Tenants[id].TmsNodeID {
+				continue
+			}
+			if _, inside := nodeStage[r.Target]; !inside {
+				hit = true
+				targets = append(targets, nodeName(p.env.Tms, r.Target))
+			}
+		}
+		if hit {
+			tenants = append(tenants, p.name(id))
+		}
+	}
+	if len(tenants) > 0 {
+		p.warn(WarnW1, p.def.Stages[i].Name, tenants, fmt.Sprintf("routes lead to TMS nodes outside the topology (%s); TRs will accumulate in those queues", strings.Join(uniqueSorted(targets), ", ")))
+	}
+}
+
+// warnW2: routes into stage i come from an ancestor stage other than its direct
+// upstream, so TRs arrive early and are held only by the orchestrator gate.
+func (p *planner) warnW2(i int, nodeStage map[uint]int) {
+	up := p.stageByName[p.def.Stages[i].Upstream]
+	var tenants, sources []string
+	for _, id := range p.candidates[i] {
+		node := p.env.Tenants[id].TmsNodeID
+		if node == 0 {
+			continue
+		}
+		hit := false
+		for _, r := range p.env.Tms.Routes {
+			if r.Target != node {
+				continue
+			}
+			if src, ok := nodeStage[r.Source]; ok && src != up && p.isAncestor(src, i) {
+				hit = true
+				sources = append(sources, p.tenantOnNode(r.Source))
+			}
+		}
+		if hit {
+			tenants = append(tenants, p.name(id))
+		}
+	}
+	if len(tenants) > 0 {
+		p.warn(WarnW2, p.def.Stages[i].Name, tenants, fmt.Sprintf("cross-stage routes from %s; TRs reach this stage early and are held by the orchestrator gate", strings.Join(uniqueSorted(sources), ", ")))
+	}
+}
+
+// warnW3: the upstream stage may release before all its members complete
+// (threshold not ALL), but a member of stage i has routes from only part of
+// them, so its TR may not have arrived when the gate opens.
+func (p *planner) warnW3(i int) {
+	upStage := p.def.Stages[p.stageByName[p.def.Stages[i].Upstream]]
+	upMembers := p.remaining[p.stageByName[upStage.Name]]
+	_, upExit := effectiveGates(upStage)
+	if upStage.Upstream == "" || upExit.Threshold == db.ThresholdAll || len(upMembers) < 2 {
+		return
+	}
+	var tenants []string
+	for _, id := range p.remaining[i] {
+		covered := 0
+		for _, uid := range upMembers {
+			if p.routeFromAny([]uint{uid}, p.env.Tenants[id].TmsNodeID) {
+				covered++
+			}
+		}
+		if covered > 0 && covered < len(upMembers) {
+			tenants = append(tenants, p.name(id))
+		}
+	}
+	if len(tenants) > 0 {
+		p.warn(WarnW3, p.def.Stages[i].Name, tenants, fmt.Sprintf("routes come from only part of stage %q while its exit threshold is %s; these members may wait for TMS forwarding after the gate opens", upStage.Name, upExit.Threshold))
+	}
+}
+
+// isAncestor reports whether stage anc is a proper ancestor of stage desc.
+func (p *planner) isAncestor(anc, desc int) bool {
+	for cur := p.def.Stages[desc]; cur.Upstream != ""; {
+		up := p.stageByName[cur.Upstream]
+		if up == anc {
+			return true
+		}
+		cur = p.def.Stages[up]
+	}
+	return false
+}
+
+// tenantOnNode returns the name of the matched tenant bound to node.
+func (p *planner) tenantOnNode(node uint) string {
+	for _, i := range p.ord {
+		for _, id := range p.candidates[i] {
+			if p.env.Tenants[id].TmsNodeID == node {
+				return p.name(id)
+			}
+		}
+	}
+	return nodeName(p.env.Tms, node)
+}
+
+// ── 4. result ────────────────────────────────────────────────────────────────
+
+func (p *planner) buildStages() {
+	hasChildren := map[string]bool{}
+	for _, s := range p.def.Stages {
+		if s.Upstream != "" {
+			hasChildren[s.Upstream] = true
+		}
+	}
+	for _, i := range p.ord {
+		s := p.def.Stages[i]
+		ps := PlanStage{Name: s.Name, Members: []PlanMember{}}
+		for _, id := range p.remaining[i] {
+			ps.Members = append(ps.Members, PlanMember{TenantID: id, Tenant: p.name(id)})
+		}
+		if s.Upstream == "" {
+			ps.Role = RoleSource
+			if len(ps.Members) == 0 {
+				p.reject(RejectSourceUnavailable, s.Name, "the source tenant is not ready or does not exist")
+			}
+		} else {
+			ps.Role, ps.Upstream = RoleStage, s.Upstream
+			ps.Entry, ps.Exit = effectiveGates(s)
+			if s.Exit != nil && !hasChildren[s.Name] {
+				p.warn(WarnExitOnTerminal, s.Name, nil, "exit has no effect on a terminal stage")
+			}
+			// An empty stage is rejected even when terminal: the DR would
+			// silently deliver nothing there. Below-n only matters when the
+			// exit releases a downstream stage.
+			switch {
+			case len(ps.Members) == 0:
+				p.reject(RejectStageEmpty, s.Name, fmt.Sprintf("stage %q has no remaining members", s.Name))
+			case hasChildren[s.Name] && ps.Exit.Threshold == db.ThresholdAtLeastN && len(ps.Members) < ps.Exit.N:
+				p.reject(RejectStageBelowN, s.Name, fmt.Sprintf("stage %q has %d remaining members, fewer than n=%d", s.Name, len(ps.Members), ps.Exit.N))
+			}
+		}
+		p.out.Plan.Stages = append(p.out.Plan.Stages, ps)
+	}
+}
+
+func nodeName(g *TmsGraph, id uint) string {
+	if n, ok := g.Nodes[id]; ok {
+		return n
+	}
+	return fmt.Sprintf("#%d", id)
+}
+
+func sortedTenants(env Env) []TenantInfo {
+	out := make([]TenantInfo, 0, len(env.Tenants))
+	for _, t := range env.Tenants {
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func sortedKeys(m map[uint][]string) []uint {
+	out := make([]uint, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func uniqueSorted(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func formatSelector(sel map[string]string) string {
+	keys := make([]string, 0, len(sel))
+	for k := range sel {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+sel[k])
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}

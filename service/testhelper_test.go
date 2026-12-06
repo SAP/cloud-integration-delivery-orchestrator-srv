@@ -80,6 +80,8 @@ func TestMain(m *testing.M) {
 		&db.GitArtifactSnapshot{},
 		&db.TenantBootstrapJob{},
 		&db.DataMigration{},
+		&db.DeliveryTopology{},
+		&db.DeliveryTopologyRevision{},
 	); err != nil {
 		fmt.Printf("FATAL: failed to migrate: %v\n", err)
 		os.Exit(1)
