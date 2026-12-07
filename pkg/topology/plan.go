@@ -526,7 +526,7 @@ func (p *planner) buildStages() {
 		if s.Upstream == "" {
 			ps.Role = RoleSource
 			if len(ps.Members) == 0 {
-				p.reject(RejectSourceUnavailable, s.Name, "the source tenant is not ready or does not exist")
+				p.reject(RejectSourceUnavailable, s.Name, "the source stage has no usable tenant (see excluded)")
 			}
 		} else {
 			ps.Role, ps.Upstream = RoleStage, s.Upstream

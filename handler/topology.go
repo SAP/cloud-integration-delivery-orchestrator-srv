@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 
@@ -103,7 +104,7 @@ func (h *Handler) ExportTopology(ctx *gin.Context) {
 		Fail(ctx, 500, err.Error())
 		return
 	}
-	ctx.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", doc.Name+".yaml"))
+	ctx.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": doc.Name + ".yaml"}))
 	ctx.Data(http.StatusOK, "application/yaml; charset=utf-8", out)
 }
 

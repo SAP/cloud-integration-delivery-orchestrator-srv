@@ -52,6 +52,7 @@ const (
 	ErrKind               IssueCode = "KIND"
 	ErrParse              IssueCode = "PARSE"
 	ErrNameRequired       IssueCode = "NAME_REQUIRED"
+	ErrNameInvalid        IssueCode = "NAME_INVALID"
 	ErrTransportMode      IssueCode = "TRANSPORT_MODE"
 	ErrNoStages           IssueCode = "NO_STAGES"
 	ErrStageNameRequired  IssueCode = "STAGE_NAME_REQUIRED"

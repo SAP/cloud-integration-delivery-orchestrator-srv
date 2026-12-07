@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -185,6 +186,51 @@ func TestTopologyAPI_InvalidAndJSON(t *testing.T) {
 	w = call(r, "POST", "/api/v1/deliveryTopology", "application/json", js, allScopes)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "UNKNOWN_FIELD") {
 		t.Fatalf("json create: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestTopologyAPI_ResourceNameValidation(t *testing.T) {
+	for _, name := range []string{"Prod", " prod", "prod ", "prod_name", "生产", "prod..test", strings.Repeat("a", 254)} {
+		t.Run(name, func(t *testing.T) {
+			r, database := newTopologyRouter(t)
+			body := strings.Replace(handlerTopoYAML, "name: h-topo", "name: "+strconv.Quote(name), 1)
+			preview := call(r, "POST", "/api/v1/deliveryTopology?dryRun=true", "application/yaml", body, allScopes)
+			if preview.Code != 200 || !strings.Contains(preview.Body.String(), "NAME_INVALID") {
+				t.Fatalf("invalid name must appear in preview violations: %d %s", preview.Code, preview.Body.String())
+			}
+			applied := call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", body, allScopes)
+			if applied.Code != 400 || !strings.Contains(applied.Body.String(), "TOPOLOGY_INVALID") || !strings.Contains(applied.Body.String(), "NAME_INVALID") {
+				t.Fatalf("invalid name must block apply: %d %s", applied.Code, applied.Body.String())
+			}
+			var count int64
+			database.Model(&db.DeliveryTopology{}).Count(&count)
+			if count != 0 {
+				t.Fatal("invalid input must not create a topology")
+			}
+		})
+	}
+}
+
+func TestTopologyAPI_ExportLegacyUnicodeName(t *testing.T) {
+	r, database := newTopologyRouter(t)
+	// Older stored revisions must remain exportable; adopting the name contract
+	// does not rewrite or prohibit reading their original definitions.
+	row := db.DeliveryTopology{Name: "生产", CurrentRevision: 1}
+	if err := database.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	revision := db.DeliveryTopologyRevision{TopologyID: row.ID, Revision: 1, Definition: db.TopologyDefinition{
+		Name: "生产", TransportMode: db.TransportModeDirect,
+		Stages: []db.TopologyStage{{Name: "src", Members: db.TopologyMembers{Tenants: []string{"h-src"}}}},
+	}}
+	if err := database.Create(&revision).Error; err != nil {
+		t.Fatal(err)
+	}
+	w := call(r, "GET", "/api/v1/deliveryTopology/"+itoa(row.ID)+"/export", "", "", allScopes)
+	disposition, params, err := mime.ParseMediaType(w.Header().Get("Content-Disposition"))
+	if w.Code != 200 || err != nil || disposition != "attachment" || params["filename"] != "生产.yaml" ||
+		!strings.Contains(w.Header().Get("Content-Disposition"), "filename*=utf-8''") || !strings.Contains(w.Body.String(), "name: 生产") {
+		t.Fatalf("UTF-8 export filename or original YAML lost: %d %v %s %s", w.Code, err, w.Header().Get("Content-Disposition"), w.Body.String())
 	}
 }
 

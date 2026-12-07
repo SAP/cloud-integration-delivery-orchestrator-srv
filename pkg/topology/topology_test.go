@@ -107,6 +107,9 @@ func TestValidate(t *testing.T) {
 		want   IssueCode
 	}{
 		{"name required", func(d *Definition) { d.Name = " " }, ErrNameRequired},
+		{"resource name uppercase", func(d *Definition) { d.Name = "Prod" }, ErrNameInvalid},
+		{"resource name leading whitespace", func(d *Definition) { d.Name = " prod" }, ErrNameInvalid},
+		{"resource name too long", func(d *Definition) { d.Name = strings.Repeat("a", 254) }, ErrNameInvalid},
 		{"transport mode", func(d *Definition) { d.TransportMode = "FTP" }, ErrTransportMode},
 		{"no stages", func(d *Definition) { d.Stages = nil }, ErrNoStages},
 		{"stage name required", func(d *Definition) { d.Stages[2].Name = "" }, ErrStageNameRequired},
@@ -178,6 +181,17 @@ stages:
     entry:
       requireApproval: true
 `
+
+func TestValidateResourceNameDoesNotChangeNestedNames(t *testing.T) {
+	d := chainDef(db.TransportModeDirect)
+	d.Name = "commerce.prod"
+	d.Stages[0].Name = "Development Stage"
+	d.Stages[1].Upstream = "Development Stage"
+	d.Stages[0].Members.Tenants = []string{"Legacy_Tenant"}
+	if issues := Validate(d); len(issues) != 0 {
+		t.Fatalf("only the topology resource's own name adopts DNS rules: %+v", issues)
+	}
+}
 
 func TestCodecRoundTripKeepsHash(t *testing.T) {
 	docs, err := Decode([]byte(sampleYAML))
@@ -603,6 +617,45 @@ func TestPlanNoWarningsForOtherInternalRoutes(t *testing.T) {
 	r := Plan(d, e, Origin{})
 	if len(r.Rejections) != 0 || hasCode(r.Plan.Report.Warnings, WarnW1) || hasCode(r.Plan.Report.Warnings, WarnW2) {
 		t.Fatalf("other internal routes are neither W1 nor W2: %+v", r)
+	}
+}
+
+func TestPlanSourceUnavailableReasons(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		mode   db.TransportMode
+		cause  Cause
+		mutate func(*Env)
+	}{
+		{"deleted", db.TransportModeDirect, CauseNotFound, func(e *Env) { delete(e.Tenants, 1) }},
+		{"not ready", db.TransportModeDirect, CauseNotReady, func(e *Env) {
+			source := e.Tenants[1]
+			source.Onboarded, source.LifecycleState = false, "configured"
+			e.Tenants[1] = source
+		}},
+		{"TMS node deleted", db.TransportModeTMS, CauseUnreachable, func(e *Env) { delete(e.Tms.Nodes, 10) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := chainEnv()
+			c.mutate(&e)
+			r := Plan(chainDef(c.mode), e, Origin{})
+			x := exclusion(r.Plan, "src-t")
+			if x == nil || x.Cause != c.cause || x.Detail == "" || len(r.Plan.Stages[0].Members) != 0 {
+				t.Fatalf("wrong source exclusion: %+v", r.Plan)
+			}
+			count := 0
+			for _, rejection := range r.Rejections {
+				if rejection.Code == RejectSourceUnavailable {
+					count++
+					if rejection.Stage != "src" || rejection.Message != "the source stage has no usable tenant (see excluded)" {
+						t.Fatalf("source rejection must cover every exclusion cause: %+v", rejection)
+					}
+				}
+			}
+			if count != 1 {
+				t.Fatalf("want one SOURCE_UNAVAILABLE, got %+v", r.Rejections)
+			}
+		})
 	}
 }
 

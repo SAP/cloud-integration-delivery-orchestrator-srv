@@ -3,6 +3,7 @@ package topology
 import (
 	"fmt"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 	"strings"
 )
 
@@ -19,6 +20,8 @@ func Validate(def Definition) []Issue {
 
 	if strings.TrimSpace(def.Name) == "" {
 		add(ErrNameRequired, "name", "", "name is required")
+	} else if err := resource.ValidateName(def.Name); err != nil {
+		add(ErrNameInvalid, "name", "", err.Error())
 	}
 	if def.TransportMode != db.TransportModeTMS && def.TransportMode != db.TransportModeDirect {
 		add(ErrTransportMode, "transportMode", "", fmt.Sprintf("transportMode must be %s or %s", db.TransportModeTMS, db.TransportModeDirect))
