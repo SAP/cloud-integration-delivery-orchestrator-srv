@@ -186,6 +186,40 @@ func TestUpdateTopology_Revisions(t *testing.T) {
 	}
 }
 
+func TestTopologyPreviewRevisionIsShared(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	ctx := context.Background()
+	preview, err := f.svc.CreateTopology(ctx, yamlInput(t, p1TopoYAML), "alice", true)
+	if err != nil || preview.Revision != 1 || preview.Plan.Origin.Revision != preview.Revision {
+		t.Fatalf("create preview: %v %+v", err, preview)
+	}
+	created := f.create(p1TopoYAML)
+	if created.Revision != preview.Revision || created.Revision != created.Plan.Origin.Revision {
+		t.Fatalf("create must share the preview revision: %+v", created)
+	}
+	for index, description := range []string{"second", "third"} {
+		base := index + 1
+		input := yamlInput(t, strings.Replace(p1TopoYAML, "transportMode: DIRECT", "description: "+description+"\ntransportMode: DIRECT", 1))
+		preview, err = f.svc.UpdateTopology(ctx, created.TopologyID, base, input, "bob", true)
+		if err != nil || preview.Revision != base+1 || preview.Plan.Origin.Revision != preview.Revision {
+			t.Fatalf("update preview: %v %+v", err, preview)
+		}
+		applied, err := f.svc.UpdateTopology(ctx, created.TopologyID, base, input, "bob", false)
+		if err != nil || applied.Revision != preview.Revision || applied.Revision != applied.Plan.Origin.Revision {
+			t.Fatalf("update apply: %v %+v", err, applied)
+		}
+		stored, err := f.svc.loadTopology(ctx, created.TopologyID)
+		if err != nil || stored.row.CurrentRevision != applied.Revision || stored.rev.Revision != applied.Revision {
+			t.Fatalf("stored revision differs from preview: %v %+v", err, stored)
+		}
+		noop, err := f.svc.UpdateTopology(ctx, created.TopologyID, applied.Revision, input, "bob", false)
+		if err != nil || noop.Changed || noop.Revision != applied.Revision || noop.Revision != noop.Plan.Origin.Revision || revisionCount(t, created.TopologyID) != int64(applied.Revision) {
+			t.Fatalf("no-op must reuse the current revision: %v %+v", err, noop)
+		}
+	}
+}
+
 func TestUpdateTopology_NoChangePlanOrigin(t *testing.T) {
 	f := newTopoFixture(t, nil)
 	f.tenant("p1-src", 0, nil)
@@ -210,13 +244,34 @@ func TestUpdateTopology_NoChangePlanOrigin(t *testing.T) {
 			if p.Plan.Origin.TopologyID != id || p.Plan.Origin.Revision != 1 {
 				t.Fatalf("no-op must use current origin: %+v", p.Plan.Origin)
 			}
-			if !c.dryRun && p.Revision != p.Plan.Origin.Revision {
+			if p.Revision != p.Plan.Origin.Revision {
 				t.Fatalf("response and plan revisions differ: response=%d origin=%d", p.Revision, p.Plan.Origin.Revision)
 			}
 			if revisionCount(t, id) != 1 {
 				t.Fatal("no-op must not write a revision")
 			}
 		})
+	}
+}
+
+func TestUpdateTopology_UnchangedHashDoesNotSkipValidation(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	id := f.create(p1TopoYAML).TopologyID
+	// Source gates are invalid and not retained by hash normalization. The hash
+	// therefore stays equal, but this must not turn an invalid request into a no-op.
+	invalid := strings.Replace(p1TopoYAML, "members: {tenants: [p1-src]}", "members: {tenants: [p1-src]}\n    entry: {requireApproval: true}", 1)
+	for _, dryRun := range []bool{true, false} {
+		p, err := f.svc.UpdateTopology(context.Background(), id, 1, yamlInput(t, invalid), "bob", dryRun)
+		if p.Changed || !hasWarning(p.Violations, topology.ErrSourceGate) || p.Plan != nil {
+			t.Fatalf("hash equality must not suppress structural validation: %+v", p)
+		}
+		if (dryRun && err != nil) || (!dryRun && !errors.Is(err, ErrTopologyInvalid)) {
+			t.Fatalf("dryRun=%v: unexpected error %v", dryRun, err)
+		}
+		if revisionCount(t, id) != 1 {
+			t.Fatal("invalid no-op request must not write a revision")
+		}
 	}
 }
 

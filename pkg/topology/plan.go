@@ -141,8 +141,9 @@ func Plan(def Definition, env Env, origin Origin) PlanResult {
 // findings straight into out. Stages are always visited in ord (parents
 // first), so a stage's upstream is resolved before it.
 type planner struct {
-	def          Definition
-	env          Env
+	def Definition
+	env Env
+	// Indexes into def.Stages in parent-first BFS order; siblings retain definition order.
 	ord          []int
 	stageByName  map[string]int  // stage name → index in def.Stages
 	tenantByName map[string]uint // tenant name → ID
@@ -400,9 +401,9 @@ func (p *planner) routeWarnings() {
 
 // warnW1: a member's node has routes to nodes outside the topology, where TRs
 // accumulate unseen.
-func (p *planner) warnW1(i int, nodeStage map[uint]int) {
+func (p *planner) warnW1(stageIndex int, nodeStage map[uint]int) {
 	var tenants, targets []string
-	for _, id := range p.remaining[i] {
+	for _, id := range p.remaining[stageIndex] {
 		hit := false
 		for _, r := range p.env.Tms.Routes {
 			if r.Source != p.env.Tenants[id].TmsNodeID {
@@ -418,16 +419,16 @@ func (p *planner) warnW1(i int, nodeStage map[uint]int) {
 		}
 	}
 	if len(tenants) > 0 {
-		p.warn(WarnW1, p.def.Stages[i].Name, tenants, fmt.Sprintf("routes lead to TMS nodes outside the topology (%s); TRs will accumulate in those queues", strings.Join(uniqueSorted(targets), ", ")))
+		p.warn(WarnW1, p.def.Stages[stageIndex].Name, tenants, fmt.Sprintf("routes lead to TMS nodes outside the topology (%s); TRs will accumulate in those queues", strings.Join(uniqueSorted(targets), ", ")))
 	}
 }
 
-// warnW2: routes into stage i come from an ancestor stage other than its direct
+// warnW2: routes into the stage come from an ancestor stage other than its direct
 // upstream, so TRs arrive early and are held only by the orchestrator gate.
-func (p *planner) warnW2(i int, nodeStage map[uint]int) {
-	up := p.stageByName[p.def.Stages[i].Upstream]
+func (p *planner) warnW2(stageIndex int, nodeStage map[uint]int) {
+	up := p.stageByName[p.def.Stages[stageIndex].Upstream]
 	var tenants, sources []string
-	for _, id := range p.candidates[i] {
+	for _, id := range p.remaining[stageIndex] {
 		node := p.env.Tenants[id].TmsNodeID
 		if node == 0 {
 			continue
@@ -437,7 +438,7 @@ func (p *planner) warnW2(i int, nodeStage map[uint]int) {
 			if r.Target != node {
 				continue
 			}
-			if src, ok := nodeStage[r.Source]; ok && src != up && p.isAncestor(src, i) {
+			if src, ok := nodeStage[r.Source]; ok && src != up && p.isAncestor(src, stageIndex) {
 				hit = true
 				sources = append(sources, p.tenantOnNode(r.Source))
 			}
@@ -447,22 +448,27 @@ func (p *planner) warnW2(i int, nodeStage map[uint]int) {
 		}
 	}
 	if len(tenants) > 0 {
-		p.warn(WarnW2, p.def.Stages[i].Name, tenants, fmt.Sprintf("cross-stage routes from %s; TRs reach this stage early and are held by the orchestrator gate", strings.Join(uniqueSorted(sources), ", ")))
+		p.warn(WarnW2, p.def.Stages[stageIndex].Name, tenants, fmt.Sprintf("cross-stage routes from %s; TRs reach this stage early and are held by the orchestrator gate", strings.Join(uniqueSorted(sources), ", ")))
 	}
 }
 
 // warnW3: the upstream stage may release before all its members complete
-// (threshold not ALL), but a member of stage i has routes from only part of
-// them, so its TR may not have arrived when the gate opens.
-func (p *planner) warnW3(i int) {
-	upStage := p.def.Stages[p.stageByName[p.def.Stages[i].Upstream]]
+// (threshold permits early release), but a member of the stage has routes from
+// only part of them, so its TR may not have arrived when the gate opens.
+func (p *planner) warnW3(stageIndex int) {
+	upStage := p.def.Stages[p.stageByName[p.def.Stages[stageIndex].Upstream]]
 	upMembers := p.remaining[p.stageByName[upStage.Name]]
 	_, upExit := effectiveGates(upStage)
 	if upStage.Upstream == "" || upExit.Threshold == db.ThresholdAll || len(upMembers) < 2 {
 		return
 	}
+	// n == member count is effectively ALL; n > member count is already a
+	// STAGE_BELOW_N rejection. Neither can release after only partial completion.
+	if upExit.Threshold == db.ThresholdAtLeastN && upExit.N >= len(upMembers) {
+		return
+	}
 	var tenants []string
-	for _, id := range p.remaining[i] {
+	for _, id := range p.remaining[stageIndex] {
 		covered := 0
 		for _, uid := range upMembers {
 			if p.routeFromAny([]uint{uid}, p.env.Tenants[id].TmsNodeID) {
@@ -474,7 +480,7 @@ func (p *planner) warnW3(i int) {
 		}
 	}
 	if len(tenants) > 0 {
-		p.warn(WarnW3, p.def.Stages[i].Name, tenants, fmt.Sprintf("routes come from only part of stage %q while its exit threshold is %s; these members may wait for TMS forwarding after the gate opens", upStage.Name, upExit.Threshold))
+		p.warn(WarnW3, p.def.Stages[stageIndex].Name, tenants, fmt.Sprintf("routes come from only part of stage %q while its exit threshold is %s; these members may wait for TMS forwarding after the gate opens", upStage.Name, upExit.Threshold))
 	}
 }
 

@@ -40,11 +40,13 @@ type TopologyInput struct {
 // Violations also carry the decode errors, unknown tenant names and a
 // taken topology name: everything that blocks apply.
 type TopologyPreview struct {
-	TopologyID uint             `json:"topologyId,omitempty"`
-	Name       string           `json:"name"`
-	Revision   int              `json:"revision,omitempty"` // revision written by apply
-	Changed    bool             `json:"changed"`            // definition differs from the current revision
-	Warnings   []topology.Issue `json:"warnings"`           // decode warnings; plan warnings are in plan.report
+	TopologyID uint   `json:"topologyId,omitempty"`
+	Name       string `json:"name"`
+	// Target revision computed by previewTopology: predicted in dry-run, stored
+	// after a successful apply. Zero means the target could not be computed.
+	Revision int              `json:"revision,omitempty"`
+	Changed  bool             `json:"changed"`  // definition differs from the current revision
+	Warnings []topology.Issue `json:"warnings"` // decode warnings; plan warnings are in plan.report
 	topology.PlanResult
 	Changes []topology.PlanChange `json:"changes"`
 
@@ -310,21 +312,21 @@ func (s *Service) CreateTopology(ctx context.Context, in TopologyInput, user str
 	}
 
 	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		row := db.DeliveryTopology{Name: p.Name, CurrentRevision: 1, CreatedBy: user, UpdatedBy: user}
+		row := db.DeliveryTopology{Name: p.Name, CurrentRevision: p.Revision, CreatedBy: user, UpdatedBy: user}
 		if err := tx.Create(&row).Error; err != nil {
 			if db.IsUniqueViolation(err) {
 				return ErrTopologyNameExists
 			}
 			return err
 		}
-		rev := db.DeliveryTopologyRevision{TopologyID: row.ID, Revision: 1, Definition: p.def,
+		rev := db.DeliveryTopologyRevision{TopologyID: row.ID, Revision: p.Revision, Definition: p.def,
 			DefinitionHash: p.hash, CreatedBy: user}
 		if err := tx.Create(&rev).Error; err != nil {
 			return err
 		}
-		p.TopologyID, p.Revision = row.ID, 1
+		p.TopologyID = row.ID
 		if p.Plan != nil {
-			p.Plan.Origin.TopologyID, p.Plan.Origin.Revision = row.ID, 1
+			p.Plan.Origin.TopologyID = row.ID
 		}
 		return nil
 	})
@@ -358,7 +360,6 @@ func (s *Service) UpdateTopology(ctx context.Context, id uint, baseRevision int,
 		return p, ErrTopologyInvalid
 	}
 	if !p.Changed {
-		p.Revision = cur.row.CurrentRevision
 		return p, nil
 	}
 
@@ -367,18 +368,16 @@ func (s *Service) UpdateTopology(ctx context.Context, id uint, baseRevision int,
 	}); err != nil {
 		return p, err
 	}
-	p.TopologyID, p.Revision = id, baseRevision+1
 	return p, nil
 }
 
-// writeRevisionWithTx stores p as revision baseRevision+1 of topology id. The
+// writeRevisionWithTx stores the revision already computed by previewTopology.
 // compare-and-swap on current_revision makes a concurrent update that
 // committed first leave no matching row.
 func writeRevisionWithTx(tx *gorm.DB, id uint, baseRevision int, p TopologyPreview, user string) error {
-	next := baseRevision + 1
 	res := tx.Model(&db.DeliveryTopology{}).
 		Where("id = ? AND current_revision = ?", id, baseRevision).
-		Updates(map[string]any{"name": p.Name, "current_revision": next, "updated_by": user})
+		Updates(map[string]any{"name": p.Name, "current_revision": p.Revision, "updated_by": user})
 	if res.Error != nil {
 		if db.IsUniqueViolation(res.Error) {
 			return ErrTopologyNameExists
@@ -388,7 +387,7 @@ func writeRevisionWithTx(tx *gorm.DB, id uint, baseRevision int, p TopologyPrevi
 	if res.RowsAffected == 0 {
 		return ErrTopologyRevisionConflict
 	}
-	return tx.Create(&db.DeliveryTopologyRevision{TopologyID: id, Revision: next, Definition: p.def,
+	return tx.Create(&db.DeliveryTopologyRevision{TopologyID: id, Revision: p.Revision, Definition: p.def,
 		DefinitionHash: p.hash, CreatedBy: user}).Error
 }
 
@@ -411,23 +410,22 @@ func (s *Service) previewTopology(env topology.Env, in TopologyInput, cur *curre
 	}
 	def := in.Doc.TopologyDefinition
 	p.def, p.hash = def, topology.Hash(def)
+	p.Revision = 1
 
-	origin := originOf(0, 1, def)
 	var base *topology.ExecutionPlan
 	if cur != nil {
 		p.TopologyID = cur.row.ID
 		p.Changed = p.hash != cur.rev.DefinitionHash
-		revision := cur.row.CurrentRevision
+		p.Revision = cur.row.CurrentRevision
 		if p.Changed {
-			revision++
+			p.Revision++
 		}
-		origin = originOf(cur.row.ID, revision, def)
 		base = topology.Plan(cur.rev.Definition, env, originOf(cur.row.ID, cur.row.CurrentRevision, cur.rev.Definition)).Plan
 	} else {
 		p.Changed = true
 	}
 
-	p.PlanResult = topology.Plan(def, env, origin)
+	p.PlanResult = topology.Plan(def, env, originOf(p.TopologyID, p.Revision, def))
 	p.Violations = append(p.Violations, topology.UnknownTenants(def, func(n string) bool { return names[n] })...)
 	p.Changes = nonNil(topology.Diff(base, p.Plan))
 	return p

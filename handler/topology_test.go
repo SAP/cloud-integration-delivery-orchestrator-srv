@@ -97,6 +97,14 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"dryRun":true`) {
 		t.Fatalf("dry-run: %d %s", w.Code, w.Body.String())
 	}
+	var preview struct {
+		Data struct {
+			Result service.TopologyPreview `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || preview.Data.Result.Revision != 1 {
+		t.Fatalf("dry-run must return its predicted revision: %v %s", err, w.Body.String())
+	}
 
 	w = call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, allScopes)
 	if w.Code != 200 {
@@ -121,6 +129,10 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 		t.Fatalf("two documents: %d", w.Code)
 	}
 	changed := strings.Replace(handlerTopoYAML, "transportMode: DIRECT", "description: changed\ntransportMode: DIRECT", 1)
+	w = call(r, "PUT", base+"?baseRevision=1&dryRun=true", "application/yaml", changed, allScopes)
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || w.Code != 200 || preview.Data.Result.Revision != 2 || preview.Data.Result.Plan == nil || preview.Data.Result.Plan.Origin.Revision != 2 {
+		t.Fatalf("update dry-run must return revision 2: %v %d %s", err, w.Code, w.Body.String())
+	}
 	if w = call(r, "PUT", base+"?baseRevision=1", "application/yaml", changed, allScopes); w.Code != 200 || !strings.Contains(w.Body.String(), `"revision":2`) {
 		t.Fatalf("update: %d %s", w.Code, w.Body.String())
 	}

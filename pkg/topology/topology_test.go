@@ -530,6 +530,82 @@ func TestPlanRouteWarnings(t *testing.T) {
 	})
 }
 
+func TestPlanW2OnlyRemainingMembers(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		mutate func(*Env)
+	}{
+		{"not ready", func(e *Env) {
+			tenant := e.Tenants[3]
+			tenant.Onboarded = false
+			e.Tenants[3] = tenant
+		}},
+		{"node missing", func(e *Env) { delete(e.Tms.Nodes, 30) }},
+		{"upstream route missing", func(e *Env) {
+			var routes []Route
+			for _, route := range e.Tms.Routes {
+				if route.Source != 20 || route.Target != 30 {
+					routes = append(routes, route)
+				}
+			}
+			e.Tms.Routes = routes
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := chainEnv()
+			e.Tms.Routes = append(e.Tms.Routes, Route{Source: 10, Target: 30}, Route{Source: 10, Target: 40})
+			c.mutate(&e)
+			r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+			if exclusion(r.Plan, "prod-a") == nil {
+				t.Fatal("test must exclude prod-a")
+			}
+			var warnings []Issue
+			for _, w := range r.Plan.Report.Warnings {
+				if w.Code == WarnW2 {
+					warnings = append(warnings, w)
+				}
+			}
+			if len(warnings) != 1 || !slices.Equal(warnings[0].Tenants, []string{"prod-b"}) {
+				t.Fatalf("W2 must only describe remaining members: %+v", warnings)
+			}
+		})
+	}
+}
+
+func TestPlanW3RequiresEarlyRelease(t *testing.T) {
+	for _, n := range []int{1, 2, 3} {
+		d := Definition{Name: "w3", TransportMode: db.TransportModeTMS, Stages: []Stage{
+			{Name: "src", Members: mem{Tenants: []string{"src-t"}}},
+			{Name: "mid", Upstream: "src", Members: mem{Tenants: []string{"mid-t", "test-a"}}, Exit: &db.StageExit{Threshold: db.ThresholdAtLeastN, N: n}},
+			{Name: "end", Upstream: "mid", Members: mem{Tenants: []string{"prod-a"}}},
+		}}
+		e := chainEnv()
+		e.Tms = graph([2]uint{10, 20}, [2]uint{10, 50}, [2]uint{20, 30})
+		r := Plan(d, e, Origin{})
+		if hasCode(r.Plan.Report.Warnings, WarnW3) != (n == 1) || hasCode(r.Rejections, RejectStageBelowN) != (n == 3) {
+			t.Fatalf("n=%d: warnings=%+v rejections=%+v", n, r.Plan.Report.Warnings, r.Rejections)
+		}
+	}
+}
+
+func TestPlanNoWarningsForOtherInternalRoutes(t *testing.T) {
+	d := chainDef(db.TransportModeTMS)
+	d.Stages = append(d.Stages, Stage{Name: "sibling", Upstream: "src", Members: mem{Tenants: []string{"test-a"}}})
+	e := chainEnv()
+	e.Tms.Nodes[50] = "sibling"
+	e.Tms.Routes = append(e.Tms.Routes,
+		Route{Source: 10, Target: 50}, // required direct upstream route
+		Route{Source: 20, Target: 20}, // same stage
+		Route{Source: 30, Target: 40}, // between members of the same stage
+		Route{Source: 20, Target: 50}, // between sibling stages
+		Route{Source: 30, Target: 20}, // downstream back to upstream
+	)
+	r := Plan(d, e, Origin{})
+	if len(r.Rejections) != 0 || hasCode(r.Plan.Report.Warnings, WarnW1) || hasCode(r.Plan.Report.Warnings, WarnW2) {
+		t.Fatalf("other internal routes are neither W1 nor W2: %+v", r)
+	}
+}
+
 func TestPlanRejectionsAndGateWarnings(t *testing.T) {
 	t.Run("source unavailable", func(t *testing.T) {
 		e := chainEnv()
