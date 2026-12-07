@@ -5,6 +5,7 @@ import (
 	"errors"
 	"gorm.io/gorm"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -436,6 +437,68 @@ stages:
     upstream: test
     members: {selector: {tier: p1prod}}
 `
+
+func TestNewValueWarnings_OnlyEditedValues(t *testing.T) {
+	env := topology.Env{Tenants: map[uint]topology.TenantInfo{
+		1: {ID: 1, Name: "edited", Labels: map[string]string{"tier": "prod", "region": "eu", "empty": ""}},
+		2: {ID: 2, Name: "other", Labels: map[string]string{"tier": "test", "region": "us", "shared": "existing"}},
+	}}
+	for _, c := range []struct {
+		name   string
+		labels map[string]string
+		keys   []string
+	}{
+		{"unchanged unique values", map[string]string{"tier": "prod", "region": "eu", "empty": ""}, nil},
+		{"added unused values sorted", map[string]string{"tier": "prod", "z": "new", "a": "new"}, []string{"a", "z"}},
+		{"changed unused value", map[string]string{"tier": "prod", "region": "ap"}, []string{"region"}},
+		{"changed value used by another tenant", map[string]string{"tier": "prod", "region": "us"}, nil},
+		{"added value used by another tenant", map[string]string{"shared": "existing"}, nil},
+		{"added empty value", map[string]string{"newEmpty": ""}, []string{"newEmpty"}},
+		{"unchanged empty value", map[string]string{"empty": ""}, nil},
+		{"changed to empty value", map[string]string{"region": ""}, []string{"region"}},
+		{"removed labels", map[string]string{}, nil},
+		{"nil labels", nil, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			warnings := newValueWarnings(env, 1, c.labels)
+			var keys []string
+			for _, warning := range warnings {
+				if warning.Code != LabelWarnNewValue || !strings.Contains(warning.Message, warning.Path+"="+c.labels[warning.Path]) {
+					t.Fatalf("unexpected warning: %+v", warning)
+				}
+				keys = append(keys, warning.Path)
+			}
+			if !slices.Equal(keys, c.keys) {
+				t.Fatalf("want warnings for %v, got %+v", c.keys, warnings)
+			}
+		})
+	}
+}
+
+func TestTenantLabels_NewValueWarningOnlyForCurrentEdit(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	id := f.tenant("p1-unique", 0, map[string]string{"tier": "prod", "region": "eu"})
+	ctx := context.Background()
+	res, err := f.svc.PlanTenantLabels(ctx, id, map[string]string{"tier": "prod", "region": "eu"})
+	if err != nil || len(res.Warnings) != 0 {
+		t.Fatalf("no-op must not repeat unique values: %v %+v", err, res.Warnings)
+	}
+	labels := map[string]string{"tier": "prod", "region": "ap"}
+	for _, apply := range []bool{false, true} {
+		if apply {
+			res, err = f.svc.ApplyTenantLabels(ctx, id, labels, false, "alice")
+		} else {
+			res, err = f.svc.PlanTenantLabels(ctx, id, labels)
+		}
+		if err != nil || len(res.Warnings) != 1 || res.Warnings[0].Code != LabelWarnNewValue || res.Warnings[0].Path != "region" {
+			t.Fatalf("only this edit's new region should warn: apply=%v err=%v warnings=%+v", apply, err, res.Warnings)
+		}
+	}
+	res, err = f.svc.PlanTenantLabels(ctx, id, labels)
+	if err != nil || len(res.Warnings) != 0 {
+		t.Fatalf("after apply the value is unchanged, not new again: %v %+v", err, res.Warnings)
+	}
+}
 
 func TestTenantLabels_PlanAndApply(t *testing.T) {
 	f := newTopoFixture(t, nil)

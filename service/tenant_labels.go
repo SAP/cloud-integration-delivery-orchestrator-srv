@@ -334,10 +334,14 @@ func newRejections(before, after []topology.Issue) []topology.Issue {
 	return out
 }
 
-// newValueWarnings flags label values that no other tenant uses (03 §8.5).
+// newValueWarnings flags only added / changed key-value pairs that no other
+// tenant uses (03 §8.5); unchanged unique values are not new input for this edit.
 func newValueWarnings(env topology.Env, tenantID uint, labels map[string]string) []topology.Issue {
 	var out []topology.Issue
 	for _, k := range sortedLabelKeys(labels) {
+		if old, exists := env.Tenants[tenantID].Labels[k]; exists && old == labels[k] {
+			continue
+		}
 		used := false
 		for id, t := range env.Tenants {
 			if v, ok := t.Labels[k]; ok && id != tenantID && v == labels[k] {
