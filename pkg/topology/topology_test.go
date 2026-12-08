@@ -155,6 +155,28 @@ func TestValidate(t *testing.T) {
 	})
 }
 
+func TestValidateUpstreamChainCycleMessage(t *testing.T) {
+	d := chainDef(db.TransportModeDirect)
+	d.Stages = append(d.Stages,
+		Stage{Name: "x", Upstream: "y", Members: mem{Tenants: []string{"x-t"}}},
+		Stage{Name: "y", Upstream: "x", Members: mem{Tenants: []string{"y-t"}}},
+		Stage{Name: "z", Upstream: "x", Members: mem{Tenants: []string{"z-t"}}},
+	)
+	issues := Validate(d)
+	if len(issues) != 3 {
+		t.Fatalf("want cycle diagnostics for x, y and z, got %+v", issues)
+	}
+	for i, stage := range []string{"x", "y", "z"} {
+		issue := issues[i]
+		if issue.Code != ErrUpstreamCycle || issue.Stage != stage ||
+			!strings.Contains(issue.Message, "upstream chain") ||
+			!strings.Contains(issue.Message, "contains a cycle") ||
+			strings.Contains(issue.Message, "part of an upstream cycle") {
+			t.Fatalf("incorrect cycle diagnostic for %s: %+v", stage, issue)
+		}
+	}
+}
+
 // ── Codec ────────────────────────────────────────────────────────────────────
 
 const sampleYAML = `schemaVersion: 1
@@ -280,6 +302,7 @@ func TestDecode(t *testing.T) {
 		}
 	})
 	t.Run("multi-document and kind dispatch", func(t *testing.T) {
+		// Decode supports streams; HTTP handlers separately require exactly one document.
 		y := sampleYAML + "---\nschemaVersion: 1\nkind: Tenant\nname: x\nlabels: {a: b}\n---\n"
 		docs, err := Decode([]byte(y))
 		if err != nil || len(docs) != 2 {
@@ -319,8 +342,34 @@ func TestUnknownTenants(t *testing.T) {
 		}
 		return false
 	})
-	if len(errs) != 1 || errs[0].Code != ErrTenantNotFound || errs[0].Path != "stages[1].members.tenants[0]" {
+	if len(errs) != 1 || errs[0].Code != ErrTenantNotFound || errs[0].Path != "stages[1].members.tenants[0]" || errs[0].Stage != "mid" {
 		t.Fatalf("unexpected %+v", errs)
+	}
+}
+
+func TestUnknownTenantsDeduplicatesEachList(t *testing.T) {
+	d := chainDef(db.TransportModeDirect)
+	d.Stages[1].Members = mem{
+		Tenants: []string{"src-t", "src-t", "ghost", "ghost", "other", "other"},
+		Exclude: []string{"src-t", "ghost", "ghost"},
+	}
+	d.Stages[2].Members = mem{Tenants: []string{"ghost", "ghost"}}
+	issues := UnknownTenants(d, func(name string) bool { return name == "src-t" })
+	want := []struct{ stage, path, tenant string }{
+		{"mid", "stages[1].members.tenants[2]", "ghost"},
+		{"mid", "stages[1].members.tenants[4]", "other"},
+		{"mid", "stages[1].members.exclude[1]", "ghost"},
+		{"end", "stages[2].members.tenants[0]", "ghost"},
+	}
+	if len(issues) != len(want) {
+		t.Fatalf("want one diagnostic per missing name per list, got %+v", issues)
+	}
+	for i, w := range want {
+		issue := issues[i]
+		if issue.Code != ErrTenantNotFound || issue.Stage != w.stage || issue.Path != w.path ||
+			!slices.Equal(issue.Tenants, []string{w.tenant}) {
+			t.Fatalf("diagnostic %d: want %+v, got %+v", i, w, issue)
+		}
 	}
 }
 
@@ -953,22 +1002,23 @@ func TestUnknownTenantsInExclude(t *testing.T) {
 
 // ── Labels ───────────────────────────────────────────────────────────────────
 
-func TestValidateLabels(t *testing.T) {
-	good := map[string]string{"tier": "prod", "a.b_c-d": "", "x": "1.2"}
-	if err := ValidateLabels(good); err != nil {
-		t.Fatal(err)
+func TestPlanPrefixedSelectorKeys(t *testing.T) {
+	prefixed := "delivery.example.com/tier"
+	d := chainDef(db.TransportModeDirect)
+	d.Stages[2].Members.Selector = map[string]string{prefixed: "prod"}
+	if issues := Validate(d); len(issues) != 0 {
+		t.Fatalf("prefixed selector must be valid: %+v", issues)
 	}
-	for _, bad := range []map[string]string{
-		{"": "x"}, {"-a": "x"}, {"a-": "x"}, {"a b": "x"}, {"k": "-v"}, {"k": "v/w"},
-		{strings.Repeat("a", 64): "x"}, {"k": strings.Repeat("v", 64)},
-	} {
-		if err := ValidateLabels(bad); err == nil {
-			t.Fatalf("expected error for %v", bad)
-		}
+	e := chainEnv()
+	tenant := e.Tenants[3]
+	tenant.Labels = map[string]string{prefixed: "prod"}
+	e.Tenants[3] = tenant
+	result := Plan(d, e, Origin{})
+	if result.Plan == nil || len(result.Violations) != 0 || !slices.Equal(members(result.Plan, "end"), []string{"prod-a"}) {
+		t.Fatalf("only the tenant with the full prefixed key must match: %+v", result)
 	}
-	if !MatchSelector(map[string]string{"a": "1"}, map[string]string{"a": "1", "b": "2"}) ||
-		MatchSelector(map[string]string{"a": "1", "b": "3"}, map[string]string{"a": "1", "b": "2"}) ||
-		MatchSelector(map[string]string{}, map[string]string{"a": "1"}) {
-		t.Fatal("selector matching")
+	d.Stages[2].Members.Selector = map[string]string{"Delivery.example.com/tier": "prod"}
+	if issues := Validate(d); !hasCode(issues, ErrSelectorInvalid) {
+		t.Fatalf("invalid prefix must remain a selector admission error: %+v", issues)
 	}
 }

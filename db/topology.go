@@ -6,7 +6,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// DeliveryTopology is the stable identity of a topology (RFC 032 P1 §3.2):
+// DeliveryTopology is the stable identity of a topology (RFC 032 P1 Decision 4):
 // the target of references (DeliveryRule.TopologyID from P2, execution plan
 // origin), the name uniqueness constraint, the current revision pointer and
 // soft delete. The definition itself lives in DeliveryTopologyRevision.

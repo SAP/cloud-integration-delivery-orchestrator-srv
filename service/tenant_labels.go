@@ -2,7 +2,7 @@ package service
 
 // tenant_labels.go — tenant labels: usage for autocomplete, label plan / apply
 // against all topologies, and a tenant's current topology membership
-// (RFC 032 P1 §3.5, 03 §8.3 / §8.5).
+// (RFC 032 P1 Decision 8, 03 §8.3 / §8.5).
 
 import (
 	"context"
@@ -16,11 +16,11 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/topology"
 )
 
 var (
-	ErrTenantNotFound        = errors.New("tenant not found")
 	ErrLabelsInvalid         = errors.New("invalid labels")
 	ErrLabelsI4Violation     = errors.New("label change would put the tenant into more than one stage of a topology")
 	ErrLabelsConfirmRequired = errors.New("label change moves the tenant across stages and requires confirm=true")
@@ -143,7 +143,7 @@ func (s *Service) planTenantLabels(ctx context.Context, tenantID uint, labels ma
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	if err := topology.ValidateLabels(labels); err != nil {
+	if err := resource.ValidateLabels(labels); err != nil {
 		return LabelPlanResult{}, nil, fmt.Errorf("%w: %s", ErrLabelsInvalid, err.Error())
 	}
 	if err := s.ensureTenantExists(ctx, tenantID); err != nil {

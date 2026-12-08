@@ -187,6 +187,30 @@ func TestUpdateTopology_Revisions(t *testing.T) {
 	}
 }
 
+func TestGetTopologyRevisionDocument_NotFound(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	id := f.create(p1TopoYAML).TopologyID
+	ctx := context.Background()
+	if _, _, err := f.svc.GetTopologyRevisionDocument(ctx, id, 9); !errors.Is(err, ErrTopologyRevisionNotFound) || errors.Is(err, ErrTopologyNotFound) {
+		t.Fatalf("missing revision must have its own error: %v", err)
+	}
+	if _, _, err := f.svc.GetTopologyRevisionDocument(ctx, id+1000, 9); !errors.Is(err, ErrTopologyNotFound) || errors.Is(err, ErrTopologyRevisionNotFound) {
+		t.Fatalf("missing topology must not be a missing revision: %v", err)
+	}
+	if revisionCount(t, id) != 1 {
+		t.Fatal("reading a missing revision must not write any revision")
+	}
+	if err := f.svc.DeleteTopology(ctx, id, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	for _, revision := range []int{0, 1, 9} {
+		if _, _, err := f.svc.GetTopologyRevisionDocument(ctx, id, revision); !errors.Is(err, ErrTopologyNotFound) || errors.Is(err, ErrTopologyRevisionNotFound) {
+			t.Fatalf("deleted topology, revision %d: %v", revision, err)
+		}
+	}
+}
+
 func TestTopologyPreviewRevisionIsShared(t *testing.T) {
 	f := newTopoFixture(t, nil)
 	f.tenant("p1-src", 0, nil)
@@ -281,14 +305,26 @@ func TestDeleteTopology(t *testing.T) {
 	f.tenant("p1-src", 0, nil)
 	id := f.create(p1TopoYAML).TopologyID
 	ctx := context.Background()
-	if err := f.svc.DeleteTopology(ctx, id); err != nil {
+	if err := f.svc.DeleteTopology(ctx, id, "bob"); err != nil {
 		t.Fatal(err)
+	}
+	var deleted db.DeliveryTopology
+	if err := testDB.Unscoped().First(&deleted, id).Error; err != nil || !deleted.DeletedAt.Valid || deleted.UpdatedBy != "bob" || deleted.CurrentRevision != 1 {
+		t.Fatalf("deletion audit: %+v (%v)", deleted, err)
+	}
+	var revision db.DeliveryTopologyRevision
+	if err := testDB.Where("topology_id = ?", id).First(&revision).Error; err != nil || revision.CreatedBy != "alice" || revisionCount(t, id) != 1 {
+		t.Fatalf("deletion must preserve revision history: %+v (%v)", revision, err)
 	}
 	if _, err := f.svc.GetTopology(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
 		t.Fatalf("want not found, got %v", err)
 	}
-	if err := f.svc.DeleteTopology(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
+	if err := f.svc.DeleteTopology(ctx, id, "carol"); !errors.Is(err, ErrTopologyNotFound) {
 		t.Fatalf("second delete: %v", err)
+	}
+	var unchanged db.DeliveryTopology
+	if err := testDB.Unscoped().First(&unchanged, id).Error; err != nil || unchanged.UpdatedBy != "bob" || !unchanged.DeletedAt.Time.Equal(deleted.DeletedAt.Time) || !unchanged.UpdatedAt.Equal(deleted.UpdatedAt) {
+		t.Fatalf("a repeated delete must not overwrite its audit: %+v (%v)", unchanged, err)
 	}
 	// The name can be reused after soft delete; the deleted topology stays hidden.
 	f.create(p1TopoYAML)
@@ -297,6 +333,37 @@ func TestDeleteTopology(t *testing.T) {
 	}
 	if _, err := f.svc.ListTopologyRevisions(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
 		t.Fatalf("revisions of a deleted topology: %v", err)
+	}
+}
+
+func TestDeleteTopology_RollsBackAuditOnFailure(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	id := f.create(p1TopoYAML).TopologyID
+	var before db.DeliveryTopology
+	if err := testDB.First(&before, id).Error; err != nil {
+		t.Fatal(err)
+	}
+	deleteError := errors.New("delete failed")
+	called := false
+	if err := testDB.Callback().Delete().Before("gorm:delete").Register(t.Name(), func(tx *gorm.DB) {
+		if tx.Statement.Table == "delivery_topologies" {
+			called = true
+			tx.AddError(deleteError)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer testDB.Callback().Delete().Remove(t.Name())
+	if err := f.svc.DeleteTopology(context.Background(), id, "bob"); !errors.Is(err, deleteError) || !called {
+		t.Fatalf("expected injected delete failure, got %v (callback=%v)", err, called)
+	}
+	var after db.DeliveryTopology
+	if err := testDB.Unscoped().First(&after, id).Error; err != nil || after.DeletedAt.Valid || after.UpdatedBy != before.UpdatedBy || !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("failed deletion must roll back its audit: before=%+v after=%+v (%v)", before, after, err)
+	}
+	if revisionCount(t, id) != 1 {
+		t.Fatal("failed deletion must preserve revision history")
 	}
 }
 
@@ -331,7 +398,7 @@ func TestUpdateTopology_Rename(t *testing.T) {
 	id := f.create(p1TopoYAML).TopologyID
 	other := f.create(strings.Replace(p1TopoYAML, "name: p1-topo", "name: p1-other", 1)).TopologyID
 	gone := f.create(strings.Replace(p1TopoYAML, "name: p1-topo", "name: p1-gone", 1)).TopologyID
-	if err := f.svc.DeleteTopology(ctx, gone); err != nil {
+	if err := f.svc.DeleteTopology(ctx, gone, "bob"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -497,6 +564,47 @@ func TestTenantLabels_NewValueWarningOnlyForCurrentEdit(t *testing.T) {
 	res, err = f.svc.PlanTenantLabels(ctx, id, labels)
 	if err != nil || len(res.Warnings) != 0 {
 		t.Fatalf("after apply the value is unchanged, not new again: %v %+v", err, res.Warnings)
+	}
+}
+
+func TestTenantLabels_PrefixedKeys(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	tenantID := f.tenant("p1-prefixed", 0, nil)
+	prefixed := "delivery.example.com/tier"
+	topologyID := f.create(strings.Replace(p1TopoYAML, "selector: {tier: p1prod}", "selector: {"+prefixed+": p1prod}", 1)).TopologyID
+	ctx := context.Background()
+	labels := map[string]string{prefixed: "p1prod"}
+	preview, err := f.svc.PlanTenantLabels(ctx, tenantID, labels)
+	if err != nil || len(preview.Violations) != 0 || len(preview.Changes) != 1 || preview.Changes[0].Kind != LabelChangeJoin || preview.Changes[0].ToStage != "prod" {
+		t.Fatalf("prefixed labels must preview a selector join: %+v (%v)", preview, err)
+	}
+	var before db.CpiTenant
+	if err := testDB.First(&before, tenantID).Error; err != nil || len(before.Labels) != 0 {
+		t.Fatalf("preview must not write labels: %+v (%v)", before.Labels, err)
+	}
+	applied, err := f.svc.ApplyTenantLabels(ctx, tenantID, labels, false, "alice")
+	if err != nil || applied.Labels[prefixed] != "p1prod" || len(applied.Labels) != 1 {
+		t.Fatalf("prefixed labels must apply without normalization: %+v (%v)", applied, err)
+	}
+	detail, err := f.svc.GetTopology(ctx, topologyID)
+	if err != nil || detail.Plan == nil || len(detail.Plan.Stages[1].Members) != 1 || detail.Plan.Stages[1].Members[0].TenantID != tenantID {
+		t.Fatalf("prefixed selector must resolve the stored labels: %+v (%v)", detail.Plan, err)
+	}
+	usage, err := f.svc.LabelUsage(ctx)
+	if err != nil || len(usage) != 1 || usage[0].Key != prefixed || len(usage[0].Values) != 1 || usage[0].Values[0].Value != "p1prod" || usage[0].Values[0].Count != 1 {
+		t.Fatalf("label usage must preserve the full key: %+v (%v)", usage, err)
+	}
+	invalid := map[string]string{"Delivery.example.com/tier": "p1prod"}
+	if _, err := f.svc.PlanTenantLabels(ctx, tenantID, invalid); !errors.Is(err, ErrLabelsInvalid) {
+		t.Fatalf("invalid prefix must be rejected by shared validation: %v", err)
+	}
+	if _, err := f.svc.ApplyTenantLabels(ctx, tenantID, invalid, false, "bob"); !errors.Is(err, ErrLabelsInvalid) {
+		t.Fatalf("invalid prefix must not apply: %v", err)
+	}
+	var after db.CpiTenant
+	if err := testDB.First(&after, tenantID).Error; err != nil || len(after.Labels) != 1 || after.Labels[prefixed] != "p1prod" {
+		t.Fatalf("invalid input must preserve stored labels: %+v (%v)", after.Labels, err)
 	}
 }
 

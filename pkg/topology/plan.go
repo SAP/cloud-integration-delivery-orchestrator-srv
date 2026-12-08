@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 )
 
 // TenantInfo is the environment snapshot of one existing tenant.
@@ -263,7 +264,7 @@ func (p *planner) stageCandidates(s Stage) []uint {
 	if len(s.Members.Selector) > 0 {
 		matched := 0
 		for _, t := range sortedTenants(p.env) {
-			if MatchSelector(s.Members.Selector, t.Labels) {
+			if resource.MatchSelector(s.Members.Selector, t.Labels) {
 				matched++
 				add(t.ID)
 			}

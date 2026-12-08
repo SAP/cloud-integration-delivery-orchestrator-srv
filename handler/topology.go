@@ -1,6 +1,6 @@
 package handler
 
-// topology.go — delivery topology endpoints (RFC 032 P1 §3.6).
+// topology.go — delivery topology endpoints (RFC 032 P1 Decision 9).
 //
 //	GET    /api/v1/deliveryTopology                       — list
 //	GET    /api/v1/deliveryTopology/:id                   — current document + live plan
@@ -30,7 +30,7 @@ const maxTopologyBody = 1 << 20
 func (h *Handler) ListTopologies(ctx *gin.Context) {
 	list, err := h.svc.ListTopologies(ctx.Request.Context())
 	if err != nil {
-		Fail(ctx, 500, err.Error())
+		Fail(ctx, http.StatusInternalServerError, err.Error())
 		return
 	}
 	OK(ctx, list)
@@ -69,7 +69,7 @@ func (h *Handler) GetTopologyRevision(ctx *gin.Context) {
 	}
 	rev, err := strconv.Atoi(ctx.Param("rev"))
 	if err != nil || rev <= 0 {
-		Fail(ctx, 400, "invalid revision")
+		Fail(ctx, http.StatusBadRequest, "invalid revision")
 		return
 	}
 	doc, _, err := h.svc.GetTopologyRevisionDocument(ctx.Request.Context(), id, rev)
@@ -89,7 +89,7 @@ func (h *Handler) ExportTopology(ctx *gin.Context) {
 	if s := ctx.Query("revision"); s != "" {
 		n, err := strconv.Atoi(s)
 		if err != nil || n <= 0 {
-			Fail(ctx, 400, "invalid revision")
+			Fail(ctx, http.StatusBadRequest, "invalid revision")
 			return
 		}
 		rev = n
@@ -101,7 +101,7 @@ func (h *Handler) ExportTopology(ctx *gin.Context) {
 	}
 	out, err := topology.EncodeYAML(doc)
 	if err != nil {
-		Fail(ctx, 500, err.Error())
+		Fail(ctx, http.StatusInternalServerError, err.Error())
 		return
 	}
 	ctx.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": doc.Name + ".yaml"}))
@@ -129,7 +129,7 @@ func (h *Handler) UpdateTopology(ctx *gin.Context) {
 	}
 	base, err := strconv.Atoi(ctx.Query("baseRevision"))
 	if err != nil || base <= 0 {
-		Fail(ctx, 400, "baseRevision query parameter is required")
+		Fail(ctx, http.StatusBadRequest, "baseRevision query parameter is required")
 		return
 	}
 	in, ok := readTopologyInput(ctx)
@@ -150,7 +150,7 @@ func (h *Handler) DeleteTopology(ctx *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.svc.DeleteTopology(ctx.Request.Context(), id); err != nil {
+	if err := h.svc.DeleteTopology(ctx.Request.Context(), id, service.UserID(ctx)); err != nil {
 		failTopology(ctx, err, nil)
 		return
 	}
@@ -160,7 +160,7 @@ func (h *Handler) DeleteTopology(ctx *gin.Context) {
 func parseTopologyID(ctx *gin.Context) (uint, bool) {
 	id, err := strconv.Atoi(ctx.Param("id"))
 	if err != nil || id <= 0 {
-		Fail(ctx, 400, "invalid topology id")
+		Fail(ctx, http.StatusBadRequest, "invalid topology id")
 		return 0, false
 	}
 	return uint(id), true
@@ -171,16 +171,21 @@ func parseTopologyID(ctx *gin.Context) (uint, bool) {
 func readTopologyInput(ctx *gin.Context) (service.TopologyInput, bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxTopologyBody))
 	if err != nil {
-		Fail(ctx, 400, "cannot read request body: "+err.Error())
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			FailCode(ctx, http.StatusRequestEntityTooLarge, "TOPOLOGY_BODY_TOO_LARGE", err.Error())
+		} else {
+			Fail(ctx, http.StatusBadRequest, "cannot read request body: "+err.Error())
+		}
 		return service.TopologyInput{}, false
 	}
 	docs, err := topology.Decode(body)
 	if err != nil {
-		FailCode(ctx, 400, "TOPOLOGY_PARSE_ERROR", err.Error())
+		FailCode(ctx, http.StatusBadRequest, "TOPOLOGY_PARSE_ERROR", err.Error())
 		return service.TopologyInput{}, false
 	}
 	if len(docs) != 1 {
-		Fail(ctx, 400, fmt.Sprintf("exactly one document is required, got %d", len(docs)))
+		FailCode(ctx, http.StatusBadRequest, "TOPOLOGY_DOCUMENT_COUNT_INVALID", fmt.Sprintf("exactly one document is required, got %d", len(docs)))
 		return service.TopologyInput{}, false
 	}
 	d := docs[0]
@@ -190,14 +195,16 @@ func readTopologyInput(ctx *gin.Context) (service.TopologyInput, bool) {
 func failTopology(ctx *gin.Context, err error, details any) {
 	switch {
 	case errors.Is(err, service.ErrTopologyNotFound):
-		FailCode(ctx, 404, "TOPOLOGY_NOT_FOUND", err.Error())
+		FailCode(ctx, http.StatusNotFound, "TOPOLOGY_NOT_FOUND", err.Error())
+	case errors.Is(err, service.ErrTopologyRevisionNotFound):
+		FailCode(ctx, http.StatusNotFound, "TOPOLOGY_REVISION_NOT_FOUND", err.Error())
 	case errors.Is(err, service.ErrTopologyInvalid):
-		FailCodeErrors(ctx, 400, "TOPOLOGY_INVALID", err.Error(), details)
+		FailCodeErrors(ctx, http.StatusBadRequest, "TOPOLOGY_INVALID", err.Error(), details)
 	case errors.Is(err, service.ErrTopologyRevisionConflict):
-		FailCodeErrors(ctx, 409, "TOPOLOGY_REVISION_CONFLICT", err.Error(), details)
+		FailCodeErrors(ctx, http.StatusConflict, "TOPOLOGY_REVISION_CONFLICT", err.Error(), details)
 	case errors.Is(err, service.ErrTopologyNameExists):
-		FailCode(ctx, 409, "TOPOLOGY_NAME_EXISTS", err.Error())
+		FailCode(ctx, http.StatusConflict, "TOPOLOGY_NAME_EXISTS", err.Error())
 	default:
-		Fail(ctx, 500, err.Error())
+		Fail(ctx, http.StatusInternalServerError, err.Error())
 	}
 }

@@ -18,6 +18,7 @@ import (
 
 var (
 	ErrTopologyNotFound         = errors.New("topology not found")
+	ErrTopologyRevisionNotFound = errors.New("topology revision not found")
 	ErrTopologyInvalid          = errors.New("topology definition is invalid")
 	ErrTopologyNameExists       = errors.New("topology name already exists")
 	ErrTopologyRevisionConflict = errors.New("topology has been modified by someone else")
@@ -272,7 +273,7 @@ func (s *Service) GetTopologyRevisionDocument(ctx context.Context, id uint, revi
 		rev = db.DeliveryTopologyRevision{}
 		if err := s.DB.WithContext(ctx).Where("topology_id = ? AND revision = ?", id, revision).First(&rev).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return topology.Document{}, 0, fmt.Errorf("%w: revision %d", ErrTopologyNotFound, revision)
+				return topology.Document{}, 0, fmt.Errorf("%w: topology %d, revision %d", ErrTopologyRevisionNotFound, id, revision)
 			}
 			return topology.Document{}, 0, err
 		}
@@ -280,15 +281,27 @@ func (s *Service) GetTopologyRevisionDocument(ctx context.Context, id uint, revi
 	return topology.NewDocument(rev.Definition), rev.Revision, nil
 }
 
-func (s *Service) DeleteTopology(ctx context.Context, id uint) error {
-	res := s.DB.WithContext(ctx).Delete(&db.DeliveryTopology{}, id)
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
-		return ErrTopologyNotFound
-	}
-	return nil
+// DeleteTopology records the deleting actor and soft-deletes the topology in
+// one transaction. The conditional audit update also keeps a repeated delete
+// from overwriting the original deleting actor.
+func (s *Service) DeleteTopology(ctx context.Context, id uint, user string) error {
+	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&db.DeliveryTopology{}).Where("id = ?", id).Update("updated_by", user)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrTopologyNotFound
+		}
+		res = tx.Delete(&db.DeliveryTopology{}, id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrTopologyNotFound
+		}
+		return nil
+	})
 }
 
 // ── plan / apply ────────────────────────────────────────────────────────────

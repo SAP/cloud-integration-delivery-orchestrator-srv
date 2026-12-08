@@ -1,6 +1,6 @@
 package handler
 
-// tenant_labels.go — tenant label endpoints (RFC 032 P1 §3.5–§3.6).
+// tenant_labels.go — tenant label endpoints (RFC 032 P1 Decisions 8 / 9).
 //
 //	GET  /api/v1/cpiTenant/labels            — keys, values and usage counts (CpiTenant.Read)
 //	GET  /api/v1/cpiTenant/:id/topologies    — topologies / stages the tenant falls into (CpiTenant.Read)

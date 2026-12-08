@@ -76,7 +76,7 @@ func Validate(def Definition) []Issue {
 		if m.Selector != nil {
 			if len(m.Selector) == 0 {
 				add(ErrSelectorEmpty, p+".members.selector", s.Name, "selector must not be empty (an empty selector would match every tenant)")
-			} else if err := ValidateLabels(m.Selector); err != nil {
+			} else if err := resource.ValidateLabels(m.Selector); err != nil {
 				add(ErrSelectorInvalid, p+".members.selector", s.Name, err.Error())
 			}
 		}
@@ -117,7 +117,7 @@ func Validate(def Definition) []Issue {
 				break // reported as UPSTREAM_NOT_FOUND
 			}
 			if seen[cur.Upstream] {
-				add(ErrUpstreamCycle, fmt.Sprintf("stages[%d].upstream", i), s.Name, fmt.Sprintf("stage %q is part of an upstream cycle and is not reachable from the source stage", s.Name))
+				add(ErrUpstreamCycle, fmt.Sprintf("stages[%d].upstream", i), s.Name, fmt.Sprintf("the upstream chain of stage %q contains a cycle and is not reachable from the source stage", s.Name))
 				break
 			}
 			seen[cur.Upstream] = true
@@ -148,17 +148,22 @@ func dedupe(names []string) []string {
 // NOT_FOUND instead (03 §8.1).
 func UnknownTenants(def Definition, exists func(name string) bool) []Issue {
 	var errs []Issue
-	check := func(names []string, path string) {
+	check := func(names []string, path, stage string) {
+		seen := make(map[string]bool, len(names))
 		for i, n := range names {
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
 			if !exists(n) {
-				errs = append(errs, Issue{Code: ErrTenantNotFound, Path: fmt.Sprintf("%s[%d]", path, i), Tenants: []string{n},
+				errs = append(errs, Issue{Code: ErrTenantNotFound, Path: fmt.Sprintf("%s[%d]", path, i), Stage: stage, Tenants: []string{n},
 					Message: fmt.Sprintf("tenant %q does not exist", n)})
 			}
 		}
 	}
 	for i, s := range def.Stages {
-		check(s.Members.Tenants, fmt.Sprintf("stages[%d].members.tenants", i))
-		check(s.Members.Exclude, fmt.Sprintf("stages[%d].members.exclude", i))
+		check(s.Members.Tenants, fmt.Sprintf("stages[%d].members.tenants", i), s.Name)
+		check(s.Members.Exclude, fmt.Sprintf("stages[%d].members.exclude", i), s.Name)
 	}
 	return errs
 }

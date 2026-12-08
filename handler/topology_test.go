@@ -3,12 +3,15 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -39,7 +42,11 @@ func newTopologyRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	h := &Handler{db: database, svc: &service.Service{DB: database, TMS: &handlerMockTmsProvider{}, Logger: l.Sugar()}}
 
 	r := gin.New()
-	r.Use(func(c *gin.Context) { c.Set("uaa_claim", db.UaaClaims{UserID: "test-user"}) })
+	r.Use(func(c *gin.Context) {
+		claim := db.UaaClaims{UserID: "test-user"}
+		claim.Subject = "test-user" // service.UserID reads the JWT subject.
+		c.Set("uaa_claim", claim)
+	})
 	requireScope := func(scope string) gin.HandlerFunc {
 		return func(c *gin.Context) {
 			for _, s := range strings.Split(c.GetHeader("X-Test-Scopes"), ",") {
@@ -166,6 +173,65 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 	}
 }
 
+func TestTopologyAPI_NotFoundCodes(t *testing.T) {
+	r, database := newTopologyRouter(t)
+	if w := call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, allScopes); w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var row db.DeliveryTopology
+	if err := database.First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v1/deliveryTopology/" + itoa(row.ID)
+	missing := "/api/v1/deliveryTopology/" + itoa(row.ID+1000)
+	for _, c := range []struct{ path, code string }{
+		{base + "/revisions/9", "TOPOLOGY_REVISION_NOT_FOUND"},
+		{base + "/export?revision=9", "TOPOLOGY_REVISION_NOT_FOUND"},
+		{missing, "TOPOLOGY_NOT_FOUND"},
+		{missing + "/revisions", "TOPOLOGY_NOT_FOUND"},
+		{missing + "/revisions/9", "TOPOLOGY_NOT_FOUND"},
+		{missing + "/export?revision=9", "TOPOLOGY_NOT_FOUND"},
+	} {
+		w := call(r, "GET", c.path, "", "", allScopes)
+		var body struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusNotFound || body.Code != c.code {
+			t.Fatalf("%s: want 404 %s, got %d %s (%v)", c.path, c.code, w.Code, w.Body.String(), err)
+		}
+	}
+	if w := call(r, "DELETE", base, "", "", allScopes); w.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
+	}
+	for _, path := range []string{base + "/revisions/1", base + "/export?revision=1", base + "/export?revision=9"} {
+		w := call(r, "GET", path, "", "", allScopes)
+		if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"code":"TOPOLOGY_NOT_FOUND"`) {
+			t.Fatalf("deleted topology must remain TOPOLOGY_NOT_FOUND: %d %s", w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestTopologyAPI_DeleteRecordsActor(t *testing.T) {
+	r, database := newTopologyRouter(t)
+	if w := call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, allScopes); w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var row db.DeliveryTopology
+	if err := database.First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Model(&row).Update("updated_by", "previous-editor").Error; err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/deliveryTopology/" + itoa(row.ID)
+	if w := call(r, "DELETE", path, "", "", allScopes); w.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
+	}
+	if err := database.Unscoped().First(&row, row.ID).Error; err != nil || !row.DeletedAt.Valid || row.UpdatedBy != "test-user" {
+		t.Fatalf("delete must record the authenticated actor: %+v (%v)", row, err)
+	}
+}
+
 func TestTopologyAPI_InvalidAndJSON(t *testing.T) {
 	r, _ := newTopologyRouter(t)
 
@@ -186,6 +252,72 @@ func TestTopologyAPI_InvalidAndJSON(t *testing.T) {
 	w = call(r, "POST", "/api/v1/deliveryTopology", "application/json", js, allScopes)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "UNKNOWN_FIELD") {
 		t.Fatalf("json create: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestTopologyAPI_RequestInputLimits(t *testing.T) {
+	r, database := newTopologyRouter(t)
+	if w := call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, allScopes); w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var row db.DeliveryTopology
+	if err := database.First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	updatePath := "/api/v1/deliveryTopology/" + itoa(row.ID) + "?baseRevision=1"
+	endpoints := []struct{ name, method, path string }{
+		{"create", "POST", "/api/v1/deliveryTopology"},
+		{"create preview", "POST", "/api/v1/deliveryTopology?dryRun=true"},
+		{"update", "PUT", updatePath},
+		{"update preview", "PUT", updatePath + "&dryRun=true"},
+	}
+	for _, c := range []struct {
+		name, body, code string
+		status           int
+	}{
+		{"over limit", handlerTopoYAML + strings.Repeat("\n", maxTopologyBody+1-len(handlerTopoYAML)), "TOPOLOGY_BODY_TOO_LARGE", http.StatusRequestEntityTooLarge},
+		{"multiple documents", handlerTopoYAML + "---\n" + handlerTopoYAML, "TOPOLOGY_DOCUMENT_COUNT_INVALID", http.StatusBadRequest},
+	} {
+		for _, endpoint := range endpoints {
+			t.Run(c.name+"/"+endpoint.name, func(t *testing.T) {
+				w := call(r, endpoint.method, endpoint.path, "application/yaml", c.body, allScopes)
+				var body struct {
+					Code string `json:"code"`
+				}
+				if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != c.status || body.Code != c.code {
+					t.Fatalf("want %d %s, got %d %s (%v)", c.status, c.code, w.Code, w.Body.String(), err)
+				}
+			})
+		}
+	}
+
+	boundary := strings.Replace(handlerTopoYAML, "name: h-topo", "name: h-boundary", 1)
+	boundary += strings.Repeat("\n", maxTopologyBody-len(boundary))
+	for _, endpoint := range []struct{ method, path string }{{"POST", "/api/v1/deliveryTopology?dryRun=true"}, {"PUT", updatePath + "&dryRun=true"}} {
+		w := call(r, endpoint.method, endpoint.path, "application/yaml", boundary, allScopes)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"violations":[]`) {
+			t.Fatalf("exactly 1 MiB must remain valid: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if err := database.First(&row, row.ID).Error; err != nil || row.CurrentRevision != 1 || row.Name != "h-topo" {
+		t.Fatalf("request failures or previews modified the topology: %+v (%v)", row, err)
+	}
+	for _, model := range []any{&db.DeliveryTopology{}, &db.DeliveryTopologyRevision{}} {
+		var count int64
+		if err := database.Model(model).Count(&count).Error; err != nil || count != 1 {
+			t.Fatalf("request failures or previews wrote rows for %T: count %d (%v)", model, count, err)
+		}
+	}
+}
+
+func TestReadTopologyInput_ReadErrorIsNotBodyTooLarge(t *testing.T) {
+	w := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(w)
+	ctx.Request = httptest.NewRequest("POST", "/api/v1/deliveryTopology", nil)
+	ctx.Request.Body = io.NopCloser(iotest.ErrReader(errors.New("read failed")))
+	if _, ok := readTopologyInput(ctx); ok || w.Code != http.StatusBadRequest ||
+		!strings.Contains(w.Body.String(), "cannot read request body: read failed") || strings.Contains(w.Body.String(), "TOPOLOGY_BODY_TOO_LARGE") {
+		t.Fatalf("other read errors must remain 400: %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -278,6 +410,12 @@ func TestLabelsAPI_ScopesAndUpsertIgnoresLabels(t *testing.T) {
 	if w := call(r, "POST", path+"/plan", "application/json", `{"labels":{"tier":"x"}}`, "CpiTenant.Read,CpiTenant.Manage"); w.Code != 403 {
 		t.Fatalf("plan without DeliveryRule.Manage: %d", w.Code)
 	}
+	if w := call(r, "PUT", path, "application/json", `{"labels":{"tier":"x"}}`, "CpiTenant.Read,DeliveryRule.Manage"); w.Code != 403 {
+		t.Fatalf("without CpiTenant.Manage: %d", w.Code)
+	}
+	if w := call(r, "POST", path+"/plan", "application/json", `{"labels":{"tier":"x"}}`, "CpiTenant.Read,DeliveryRule.Manage"); w.Code != 403 {
+		t.Fatalf("plan without CpiTenant.Manage: %d", w.Code)
+	}
 	// A missing labels key must not clear the labels.
 	if w := call(r, "PUT", path, "application/json", `{"confirm":true}`, allScopes); w.Code != 400 {
 		t.Fatalf("missing labels: %d %s", w.Code, w.Body.String())
@@ -316,6 +454,41 @@ func TestLabelsAPI_ScopesAndUpsertIgnoresLabels(t *testing.T) {
 	database.First(&after, tn.ID)
 	if len(after.Labels) != 0 {
 		t.Fatalf("labels not cleared: %v", after.Labels)
+	}
+}
+
+func TestLabelsAPI_PrefixedKeys(t *testing.T) {
+	r, database := newTopologyRouter(t)
+	var tenant db.CpiTenant
+	if err := database.Where("name = ?", "h-prod").First(&tenant).Error; err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/cpiTenant/" + itoa(tenant.ID) + "/labels"
+	labels := `{"labels":{"delivery.example.com/tier":"prod","tier":"test"}}`
+	for _, req := range []struct{ method, path string }{{"POST", path + "/plan"}, {"PUT", path}} {
+		w := call(r, req.method, req.path, "application/json", labels, allScopes)
+		var body struct {
+			Data service.LabelPlanResult `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || len(body.Data.Labels) != 2 || body.Data.Labels["delivery.example.com/tier"] != "prod" || body.Data.Labels["tier"] != "test" {
+			t.Fatalf("prefixed and unprefixed keys must stay distinct: %d %s (%v)", w.Code, w.Body.String(), err)
+		}
+		if req.method == "POST" {
+			var unchanged db.CpiTenant
+			if err := database.First(&unchanged, tenant.ID).Error; err != nil || len(unchanged.Labels) != 1 || unchanged.Labels["tier"] != "hprod" {
+				t.Fatalf("preview must not write labels: %+v (%v)", unchanged.Labels, err)
+			}
+		}
+	}
+	for _, req := range []struct{ method, path string }{{"POST", path + "/plan"}, {"PUT", path}} {
+		w := call(r, req.method, req.path, "application/json", `{"labels":{"Delivery.example.com/tier":"prod"}}`, allScopes)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"LABELS_INVALID"`) {
+			t.Fatalf("invalid prefix: %d %s", w.Code, w.Body.String())
+		}
+	}
+	var stored db.CpiTenant
+	if err := database.First(&stored, tenant.ID).Error; err != nil || len(stored.Labels) != 2 || stored.Labels["delivery.example.com/tier"] != "prod" || stored.Labels["tier"] != "test" {
+		t.Fatalf("stored labels must preserve both keys after rejected input: %+v (%v)", stored.Labels, err)
 	}
 }
 

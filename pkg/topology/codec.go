@@ -24,7 +24,8 @@ var unknownFieldMsg = regexp.MustCompile(`^line (\d+): field (.+) not found in t
 // Decode parses one or more documents separated by "---". JSON input is
 // accepted as well (JSON is valid YAML). Unknown fields are reported as
 // warnings and ignored (D27). An error is returned only when the stream itself
-// is not readable.
+// is not readable. HTTP handlers separately require exactly one document
+// (P1 Decision 9); this decoder does not impose that request-level limit.
 func Decode(data []byte) ([]Decoded, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
