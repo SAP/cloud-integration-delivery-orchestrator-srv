@@ -220,6 +220,8 @@ func labelEffectOn(t currentTopology, envBefore, envAfter topology.Env, tenantID
 		stagesAfter:      planAfter.Membership[tenantID],
 		executionChanges: labelExecutionChanges(t, planBefore.Plan, planAfter.Plan),
 	}
+	// Every violation naming the edited tenant blocks its label change; callers
+	// must not assume a single code (on a stored revision it is I4 today).
 	// Violations naming other tenants predate the change: a label change
 	// cannot move other tenants.
 	for _, v := range planAfter.Violations {

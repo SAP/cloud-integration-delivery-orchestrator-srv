@@ -74,6 +74,27 @@ func TestUpsertCpiTenant_Create_RequiresName(t *testing.T) {
 	}
 }
 
+// RFC 032 P1 F8: a new tenant has no labels, so it cannot match a selector
+// until labels are added through the label plan / apply (with its I4 check).
+func TestUpsertCpiTenant_Create_IgnoresLabels(t *testing.T) {
+	h, database := newTestHandler(t)
+	t.Cleanup(func() {
+		database.Unscoped().Where("1=1").Delete(&db.CpiTenant{})
+	})
+
+	w := postJSON(t, h.UpsertCpiTenant, map[string]any{"name": "tenant-labels", "Labels": map[string]string{"tier": "prod"}})
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var stored db.CpiTenant
+	if err := database.Where("name = ?", "tenant-labels").First(&stored).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Labels) != 0 {
+		t.Fatalf("create must not store labels, got %v", stored.Labels)
+	}
+}
+
 func TestUpsertCpiTenant_Create_SetsDraftState(t *testing.T) {
 	h, database := newTestHandler(t)
 	t.Cleanup(func() {

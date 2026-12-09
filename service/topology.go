@@ -348,7 +348,8 @@ func (s *Service) CreateTopology(ctx context.Context, in TopologyInput, user str
 
 // UpdateTopology plans (dryRun) or writes a new revision. baseRevision must
 // equal the current revision (optimistic concurrency, 05 §4). A definition
-// with the same normalised hash as the current revision is a no-op.
+// with the same normalised hash as the current revision is still validated
+// but writes no new revision.
 func (s *Service) UpdateTopology(ctx context.Context, id uint, baseRevision int, in TopologyInput, user string, dryRun bool) (TopologyPreview, error) {
 	cur, err := s.loadTopology(ctx, id)
 	if err != nil {

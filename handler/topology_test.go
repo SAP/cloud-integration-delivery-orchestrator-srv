@@ -417,6 +417,9 @@ func TestLabelsAPI_ScopesAndUpsertIgnoresLabels(t *testing.T) {
 		t.Fatalf("plan without CpiTenant.Manage: %d", w.Code)
 	}
 	// A missing labels key must not clear the labels.
+	if w := call(r, "POST", path+"/plan", "application/json", `{}`, allScopes); w.Code != 400 {
+		t.Fatalf("plan without labels: %d %s", w.Code, w.Body.String())
+	}
 	if w := call(r, "PUT", path, "application/json", `{"confirm":true}`, allScopes); w.Code != 400 {
 		t.Fatalf("missing labels: %d %s", w.Code, w.Body.String())
 	}

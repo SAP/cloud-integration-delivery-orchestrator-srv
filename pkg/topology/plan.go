@@ -383,6 +383,8 @@ func (p *planner) routeWarnings() {
 		return
 	}
 	// Nodes inside the topology: those of every matched tenant, ready or not.
+	// W1–W3 describe the cTMS route configuration; TMS imports and forwards
+	// regardless of the orchestrator's readiness, and readiness is transient.
 	nodeStage := map[uint]int{}
 	for _, i := range p.ord {
 		for _, id := range p.candidates[i] {

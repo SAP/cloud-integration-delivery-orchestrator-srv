@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -407,8 +408,8 @@ func TestUpsertCpiTenant_Update_RejectsRename(t *testing.T) {
 	t.Cleanup(func() { database.Unscoped().Delete(&db.CpiTenant{}, tenant.ID) })
 
 	w := postJSON(t, h.UpsertCpiTenant, map[string]any{"ID": tenant.ID, "Name": "renamed", "Group": "g"})
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"TENANT_NAME_IMMUTABLE"`) {
+		t.Fatalf("status = %d, want 400 TENANT_NAME_IMMUTABLE; body = %s", w.Code, w.Body.String())
 	}
 	var got db.CpiTenant
 	database.First(&got, tenant.ID)

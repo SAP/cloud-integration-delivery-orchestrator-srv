@@ -10,7 +10,9 @@ import (
 
 // Hash returns the SHA-256 of the normalised definition. Two definitions that
 // differ only in ordering (tenant lists, stage order) or in spelling out default
-// entry/exit values have the same hash, so re-submitting them is a no-op (05 §4).
+// entry/exit values have the same hash, so re-submitting them writes no new
+// revision (05 §4). The source stage's entry / exit are dropped, so an equal
+// hash does not prove the definition passes Validate.
 func Hash(def Definition) string {
 	b, _ := json.Marshal(normalize(def)) // map keys are sorted by encoding/json
 	sum := sha256.Sum256(b)

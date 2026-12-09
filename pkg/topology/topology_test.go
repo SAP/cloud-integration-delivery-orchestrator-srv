@@ -635,6 +635,31 @@ func TestPlanW2OnlyRemainingMembers(t *testing.T) {
 	}
 }
 
+// W2 describes the cTMS route configuration: a route from a matched but
+// not-ready ancestor tenant still warns, since TMS forwards on any import and
+// readiness is transient.
+func TestPlanW2SourcesIncludeNotReadyTenants(t *testing.T) {
+	d := Definition{Name: "w2src", TransportMode: db.TransportModeTMS, Stages: []Stage{
+		{Name: "src", Members: mem{Tenants: []string{"src-t"}}},
+		{Name: "a", Upstream: "src", Members: mem{Tenants: []string{"mid-t", "test-a"}}},
+		{Name: "b", Upstream: "a", Members: mem{Tenants: []string{"prod-a"}}},
+		{Name: "c", Upstream: "b", Members: mem{Tenants: []string{"prod-b"}}},
+	}}
+	env := func(testAReady bool) Env {
+		e := chainEnv()
+		e.Tms = graph([2]uint{10, 20}, [2]uint{10, 50}, [2]uint{20, 30}, [2]uint{30, 40}, [2]uint{50, 40})
+		testA := e.Tenants[5]
+		testA.Onboarded = testAReady
+		e.Tenants[5] = testA
+		return e
+	}
+	for _, ready := range []bool{true, false} {
+		if w := Plan(d, env(ready), Origin{}).Plan.Report.Warnings; !hasCode(w, WarnW2) {
+			t.Fatalf("source ready=%v: a cross-stage route from an ancestor tenant must warn W2: %+v", ready, w)
+		}
+	}
+}
+
 func TestPlanW3RequiresEarlyRelease(t *testing.T) {
 	for _, n := range []int{1, 2, 3} {
 		d := Definition{Name: "w3", TransportMode: db.TransportModeTMS, Stages: []Stage{
