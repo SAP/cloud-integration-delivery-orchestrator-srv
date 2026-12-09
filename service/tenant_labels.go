@@ -153,7 +153,10 @@ func (s *Service) planTenantLabels(ctx context.Context, tenantID uint, labels ma
 	if err != nil {
 		return LabelPlanResult{}, nil, err
 	}
-	envAfter := withLabels(envBefore, tenantID, labels)
+	envAfter, ok := withLabels(envBefore, tenantID, labels)
+	if !ok {
+		return LabelPlanResult{}, nil, ErrTenantNotFound
+	}
 	tenantName := envBefore.Tenants[tenantID].Name
 
 	res := LabelPlanResult{Labels: labels, Changes: []LabelMembershipChange{}, ExecutionChanges: []LabelExecutionChange{}, Violations: []topology.Issue{}, Warnings: []topology.Issue{}}
@@ -358,13 +361,18 @@ func newValueWarnings(env topology.Env, tenantID uint, labels map[string]string)
 }
 
 // withLabels returns a copy of env in which tenantID carries labels.
-func withLabels(env topology.Env, tenantID uint, labels map[string]string) topology.Env {
+// It returns false if tenantID is absent from env.Tenants so callers never
+// plan against a fabricated zero-value tenant.
+func withLabels(env topology.Env, tenantID uint, labels map[string]string) (topology.Env, bool) {
+	t, ok := env.Tenants[tenantID]
+	if !ok {
+		return topology.Env{}, false
+	}
 	out := env
 	out.Tenants = maps.Clone(env.Tenants)
-	t := out.Tenants[tenantID]
 	t.Labels = labels
 	out.Tenants[tenantID] = t
-	return out
+	return out, true
 }
 
 // topologiesWithEnv loads every topology's current revision and the

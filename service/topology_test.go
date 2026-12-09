@@ -814,7 +814,10 @@ func TestLabelEffectOn_MultipleStagesKeepsIndependentResults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	after := withLabels(before, id, map[string]string{"tier": "p1test", "zone": "p1z"})
+	after, ok := withLabels(before, id, map[string]string{"tier": "p1test", "zone": "p1z"})
+	if !ok {
+		t.Fatal("expected tenant to exist in env")
+	}
 	e := labelEffectOn(*cur, before, after, id, "p1-new")
 	if len(e.stagesAfter) != 2 || e.change != nil || len(e.violations) != 1 || e.violations[0].Code != topology.ErrTenantInManyStages {
 		t.Fatalf("I4 must be a violation, not a membership summary: %+v", e)
@@ -824,6 +827,18 @@ func TestLabelEffectOn_MultipleStagesKeepsIndependentResults(t *testing.T) {
 	}
 	if len(e.executionChanges) != 1 || e.executionChanges[0].Stage != "prod" || e.executionChanges[0].Kind != topology.ChangeMembersAdded {
 		t.Fatalf("I4 must not suppress independent execution changes: %+v", e.executionChanges)
+	}
+}
+
+func TestWithLabels_MissingTenantReturnsFalse(t *testing.T) {
+	before := topology.Env{Tenants: map[uint]topology.TenantInfo{
+		1: {ID: 1, Name: "p1-a", Labels: map[string]string{"tier": "test"}},
+	}}
+	if _, ok := withLabels(before, 999, map[string]string{"tier": "prod"}); ok {
+		t.Fatal("expected ok=false when tenant is absent from env")
+	}
+	if _, exists := before.Tenants[999]; exists {
+		t.Fatal("missing tenant must not mutate original env")
 	}
 }
 
