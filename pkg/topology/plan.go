@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
@@ -45,66 +44,27 @@ type Env struct {
 	TmsUnavailableDetail string
 }
 
-type Origin struct {
-	TopologyID   uint      `json:"topologyId"`
-	TopologyName string    `json:"topologyName"`
-	Revision     int       `json:"revision"`
-	GeneratedAt  time.Time `json:"generatedAt"`
-}
-
-// ExecutionPlan is the output of plan (02 §2.4).
-type ExecutionPlan struct {
-	PlanVersion   int              `json:"planVersion"`
-	Origin        Origin           `json:"origin"`
-	TransportMode db.TransportMode `json:"transportMode"`
-	Stages        []PlanStage      `json:"stages"`
-	Report        Report           `json:"report"`
-}
-
-// Role distinguishes the source stage from the other stages in a plan.
-type Role string
-
-const (
-	RoleSource Role = "SOURCE"
-	RoleStage  Role = "STAGE"
+// Execution plan types live in db (P2 Decision 2) and are re-exported here as aliases.
+type (
+	Origin        = db.Origin
+	ExecutionPlan = db.ExecutionPlan
+	Role          = db.Role
+	PlanStage     = db.PlanStage
+	PlanMember    = db.PlanMember
+	Report        = db.Report
+	Cause         = db.Cause
+	Exclusion     = db.Exclusion
 )
 
-type PlanStage struct {
-	Name     string         `json:"name"`
-	Role     Role           `json:"role"`
-	Upstream string         `json:"upstream,omitempty"`
-	Entry    *db.StageEntry `json:"entry,omitempty"`
-	Exit     *db.StageExit  `json:"exit,omitempty"`
-	Members  []PlanMember   `json:"members"`
-}
-
-type PlanMember struct {
-	TenantID uint   `json:"tenantId"`
-	Tenant   string `json:"tenant"`
-}
-
-type Report struct {
-	Excluded []Exclusion `json:"excluded,omitempty"`
-	Warnings []Issue     `json:"warnings,omitempty"`
-}
-
-// Cause is why a matched tenant is not a plan member (02 §2.4).
-type Cause string
-
 const (
-	CauseSpecExclude Cause = "SPEC_EXCLUDE"
-	CauseNotReady    Cause = "NOT_READY"
-	CauseUnreachable Cause = "UNREACHABLE"
-	CauseNotFound    Cause = "NOT_FOUND"
-)
+	RoleSource = db.RoleSource
+	RoleStage  = db.RoleStage
 
-type Exclusion struct {
-	Stage    string `json:"stage"`
-	TenantID uint   `json:"tenantId,omitempty"` // absent for NOT_FOUND
-	Tenant   string `json:"tenant"`
-	Cause    Cause  `json:"cause"`
-	Detail   string `json:"detail,omitempty"`
-}
+	CauseSpecExclude = db.CauseSpecExclude
+	CauseNotReady    = db.CauseNotReady
+	CauseUnreachable = db.CauseUnreachable
+	CauseNotFound    = db.CauseNotFound
+)
 
 // PlanResult separates what blocks what: Violations block topology apply (and
 // label apply for I4), Rejections block DR creation, Plan.Report informs.

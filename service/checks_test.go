@@ -263,7 +263,7 @@ func TestDeliveryRuleCheck_RejectsPatternMismatchWithoutCallingCPI(t *testing.T)
 	}, &db.DeliveryRule{
 		Name:           "rule-1",
 		VersionPattern: "1.*",
-	})
+	}, nil)
 
 	if err == nil || !strings.Contains(err.Error(), "not match pattern") {
 		t.Fatalf("expected version pattern mismatch, got %v", err)
@@ -273,7 +273,7 @@ func TestDeliveryRuleCheck_RejectsPatternMismatchWithoutCallingCPI(t *testing.T)
 	}
 }
 
-func TestDeliveryRuleCheck_SkipsCurrentTenantInIncludedTenants(t *testing.T) {
+func TestDeliveryRuleCheck_SkipsCurrentTenantInTargets(t *testing.T) {
 	callCount := 0
 	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		callCount++
@@ -289,10 +289,7 @@ func TestDeliveryRuleCheck_SkipsCurrentTenantInIncludedTenants(t *testing.T) {
 	}, &db.DeliveryRule{
 		Name:           "rule-1",
 		VersionPattern: "1.*",
-		IncludedTenants: []db.CpiTenant{
-			sourceTenant,
-		},
-	})
+	}, []db.CpiTenant{sourceTenant})
 
 	if err != nil {
 		t.Fatalf("expected current tenant to be skipped, got %v", err)
@@ -325,10 +322,7 @@ func TestDeliveryRuleCheck_RejectsDowngradeInTargetTenant(t *testing.T) {
 	}, &db.DeliveryRule{
 		Name:           "rule-1",
 		VersionPattern: "1.*",
-		IncludedTenants: []db.CpiTenant{
-			target,
-		},
-	})
+	}, []db.CpiTenant{target})
 
 	if err == nil || !strings.Contains(err.Error(), "would downgrade existing version") {
 		t.Fatalf("expected downgrade error, got %v", err)

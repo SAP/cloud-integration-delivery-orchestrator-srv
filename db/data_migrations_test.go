@@ -171,6 +171,112 @@ func TestRunDataMigrations_FreshDB(t *testing.T) {
 	}
 }
 
+func TestP2DropLegacyTopologyColumns(t *testing.T) {
+	dsn := "file:" + t.Name() + "?mode=memory&cache=private"
+	database, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if err := database.AutoMigrate(
+		&CpiTenant{}, &DeliveryRule{}, &DeliveryRequest{}, &ArtifactTenantOperation{},
+		&TenantBootstrapJob{}, &DeliveryTopology{}, &DeliveryTopologyRevision{}, &DataMigration{},
+	); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+
+	// Simulate legacy pre-P2 columns and join tables.
+	for _, stmt := range []string{
+		`ALTER TABLE delivery_rules ADD COLUMN source_tenant_id INTEGER`,
+		`ALTER TABLE delivery_rules ADD COLUMN target_nodes TEXT`,
+		`ALTER TABLE delivery_rules ADD COLUMN target_routes TEXT`,
+		`ALTER TABLE cpi_tenants ADD COLUMN "group" TEXT DEFAULT ''`,
+		`CREATE TABLE included_tenants (delivery_rule_id INTEGER, cpi_tenant_id INTEGER)`,
+		`CREATE TABLE excluded_tenants (delivery_rule_id INTEGER, cpi_tenant_id INTEGER)`,
+	} {
+		if err := database.Exec(stmt).Error; err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	// Seed a tenant, rule, historical DR (no execution plan) and op.
+	tenant := CpiTenant{Name: "hist-src", CfApiEndpoint: "https://a", CfOrg: "org-hist", LifecycleState: lifecycle.TenantReady}
+	if err := database.Create(&tenant).Error; err != nil {
+		t.Fatal(err)
+	}
+	rule := DeliveryRule{Name: "hist-rule", VersionPattern: "1.*.*", Active: true}
+	if err := database.Create(&rule).Error; err != nil {
+		t.Fatal(err)
+	}
+	dr := DeliveryRequest{
+		Name:            "historical-dr",
+		SourceTenantID:  tenant.ID,
+		DeliveryRuleID:  rule.ID,
+		AggregateStatus: lifecycle.AggDeployed,
+	}
+	if err := database.Create(&dr).Error; err != nil {
+		t.Fatal(err)
+	}
+	op := ArtifactTenantOperation{
+		DeliveryRequestID:      dr.ID,
+		TenantID:               tenant.ID,
+		ArtifactTechID:         "iflow-hist",
+		ArtifactVersion:        "1.0.0",
+		TransportRequestNumber: "TR-HIST-1",
+	}
+	if err := database.Create(&op).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	m := database.Migrator()
+	for _, col := range []string{"source_tenant_id", "target_nodes", "target_routes"} {
+		if !m.HasColumn("delivery_rules", col) {
+			t.Fatalf("precondition failed: delivery_rules.%s should exist before migration", col)
+		}
+	}
+	if !m.HasColumn("cpi_tenants", "group") {
+		t.Fatalf("precondition failed: cpi_tenants.group should exist before migration")
+	}
+
+	// Run twice to verify idempotency.
+	for i := 0; i < 2; i++ {
+		if err := p2DropLegacyTopologyColumns(database); err != nil {
+			t.Fatalf("p2DropLegacyTopologyColumns run %d: %v", i+1, err)
+		}
+	}
+
+	for _, col := range []string{"source_tenant_id", "target_nodes", "target_routes"} {
+		if m.HasColumn("delivery_rules", col) {
+			t.Errorf("delivery_rules.%s should be dropped", col)
+		}
+	}
+	for _, tbl := range []string{"included_tenants", "excluded_tenants"} {
+		if m.HasTable(tbl) {
+			t.Errorf("table %s should be dropped", tbl)
+		}
+	}
+	if m.HasColumn("cpi_tenants", "group") {
+		t.Errorf("cpi_tenants.group should be dropped")
+	}
+
+	// Historical DR, rule, tenant, and op remain intact.
+	var gotDR DeliveryRequest
+	if err := database.First(&gotDR, dr.ID).Error; err != nil {
+		t.Fatalf("historical DR lost: %v", err)
+	}
+	if gotDR.DeliveryRuleID != rule.ID || gotDR.SourceTenantID != tenant.ID || gotDR.ExecutionPlan != nil {
+		t.Fatalf("historical DR altered: %+v", gotDR)
+	}
+	var gotOp ArtifactTenantOperation
+	if err := database.First(&gotOp, op.ID).Error; err != nil {
+		t.Fatalf("historical op lost: %v", err)
+	}
+	if gotOp.TenantID != tenant.ID || gotOp.TransportRequestNumber != "TR-HIST-1" {
+		t.Fatalf("historical op altered: %+v", gotOp)
+	}
+}
+
 func TestCpiTenant_IsOnboarded(t *testing.T) {
 	tests := []struct {
 		name   string

@@ -211,10 +211,10 @@ type labelEffect struct {
 // where the tenant lands. Membership is taken before readiness filtering, so a
 // not-ready tenant still joins / leaves stages; entering a stage while not
 // ready or not reachable is reported as a warning.
-func labelEffectOn(t currentTopology, envBefore, envAfter topology.Env, tenantID uint, tenantName string) labelEffect {
-	origin := originOf(t.row.ID, t.row.CurrentRevision, t.rev.Definition)
-	planBefore := topology.Plan(t.rev.Definition, envBefore, origin)
-	planAfter := topology.Plan(t.rev.Definition, envAfter, origin)
+func labelEffectOn(t CurrentTopology, envBefore, envAfter topology.Env, tenantID uint, tenantName string) labelEffect {
+	origin := originOf(t.Topology.ID, t.Topology.CurrentRevision, t.Revision.Definition)
+	planBefore := topology.Plan(t.Revision.Definition, envBefore, origin)
+	planAfter := topology.Plan(t.Revision.Definition, envAfter, origin)
 	e := labelEffect{
 		stagesBefore:     planBefore.Membership[tenantID],
 		stagesAfter:      planAfter.Membership[tenantID],
@@ -226,14 +226,14 @@ func labelEffectOn(t currentTopology, envBefore, envAfter topology.Env, tenantID
 	// cannot move other tenants.
 	for _, v := range planAfter.Violations {
 		if slices.Contains(v.Tenants, tenantName) {
-			v.Message = fmt.Sprintf("topology %q: %s", t.row.Name, v.Message)
+			v.Message = fmt.Sprintf("topology %q: %s", t.Topology.Name, v.Message)
 			e.violations = append(e.violations, v)
 		}
 	}
 	// DR-creation rejections do not block label apply, so the ones this change
 	// introduces are warnings; those that existed before belong to the topology.
 	for _, r := range newRejections(planBefore.Rejections, planAfter.Rejections) {
-		r.Message = fmt.Sprintf("topology %q: DR creation would be rejected: %s", t.row.Name, r.Message)
+		r.Message = fmt.Sprintf("topology %q: DR creation would be rejected: %s", t.Topology.Name, r.Message)
 		e.warnings = append(e.warnings, r)
 	}
 
@@ -245,8 +245,8 @@ func labelEffectOn(t currentTopology, envBefore, envAfter topology.Env, tenantID
 // labelMembershipChange classifies the edited tenant's pre-readiness membership.
 // An I4-invalid new membership has no JOIN / LEAVE / MOVE summary; its violation
 // is collected independently by labelEffectOn.
-func labelMembershipChange(t currentTopology, before, after []string) *LabelMembershipChange {
-	c := LabelMembershipChange{TopologyID: t.row.ID, Topology: t.row.Name}
+func labelMembershipChange(t CurrentTopology, before, after []string) *LabelMembershipChange {
+	c := LabelMembershipChange{TopologyID: t.Topology.ID, Topology: t.Topology.Name}
 	switch {
 	case len(before) == 0 && len(after) == 1:
 		c.Kind, c.ToStage = LabelChangeJoin, after[0]
@@ -291,13 +291,13 @@ func labelEntryWarnings(plan topology.PlanResult, tenantID uint, tenantName stri
 // labelExecutionChanges projects only member deltas from the shared planner.
 // It is independent of the edited tenant's JOIN / LEAVE / MOVE classification:
 // leaving an upstream stage can exclude downstream tenants without emptying it.
-func labelExecutionChanges(t currentTopology, before, after *topology.ExecutionPlan) []LabelExecutionChange {
+func labelExecutionChanges(t CurrentTopology, before, after *topology.ExecutionPlan) []LabelExecutionChange {
 	var out []LabelExecutionChange
 	for _, change := range topology.Diff(before, after) {
 		if change.Kind != topology.ChangeMembersAdded && change.Kind != topology.ChangeMembersLeft {
 			continue
 		}
-		e := LabelExecutionChange{TopologyID: t.row.ID, Topology: t.row.Name, PlanChange: change}
+		e := LabelExecutionChange{TopologyID: t.Topology.ID, Topology: t.Topology.Name, PlanChange: change}
 		if change.Kind == topology.ChangeMembersLeft {
 			for _, x := range after.Report.Excluded {
 				if x.Stage == change.Stage && slices.Contains(change.Tenants, x.Tenant) {
@@ -379,14 +379,14 @@ func withLabels(env topology.Env, tenantID uint, labels map[string]string) (topo
 
 // topologiesWithEnv loads every topology's current revision and the
 // environment to plan them; the cTMS graph is read only if a TMS topology exists.
-func (s *Service) topologiesWithEnv(ctx context.Context) ([]currentTopology, topology.Env, error) {
+func (s *Service) topologiesWithEnv(ctx context.Context) ([]CurrentTopology, topology.Env, error) {
 	tops, err := s.currentTopologies(ctx)
 	if err != nil {
 		return nil, topology.Env{}, err
 	}
 	needTms := false
 	for _, t := range tops {
-		needTms = needTms || t.rev.Definition.TransportMode == db.TransportModeTMS
+		needTms = needTms || t.Revision.Definition.TransportMode == db.TransportModeTMS
 	}
 	env, err := s.TopologyEnv(ctx, needTms)
 	return tops, env, err
@@ -453,10 +453,10 @@ func (s *Service) TenantTopologies(ctx context.Context, tenantID uint) ([]Tenant
 	}
 	out := []TenantTopologyMembership{}
 	for _, t := range tops {
-		def := t.rev.Definition
-		res := topology.Plan(def, env, originOf(t.row.ID, t.row.CurrentRevision, def))
+		def := t.Revision.Definition
+		res := topology.Plan(def, env, originOf(t.Topology.ID, t.Topology.CurrentRevision, def))
 		for _, stage := range res.Membership[tenantID] {
-			m := TenantTopologyMembership{TopologyID: t.row.ID, Topology: t.row.Name, TransportMode: def.TransportMode,
+			m := TenantTopologyMembership{TopologyID: t.Topology.ID, Topology: t.Topology.Name, TransportMode: def.TransportMode,
 				Stage: stage, Status: MembershipMember}
 			if res.Plan != nil {
 				for _, x := range res.Plan.Report.Excluded {

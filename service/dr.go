@@ -45,7 +45,7 @@ func (s *Service) QueryDrWithAssociations(drID uint) (dr *db.DeliveryRequest, er
 	if err := s.DB.
 		Preload("SourceTenant").
 		Preload("DeliveryRule").
-		Preload("DeliveryRule.IncludedTenants").
+		Preload("DeliveryRule.Topology").
 		Preload("ArtifactTenantOperations.Tenant").
 		Preload("Conditions", func(db *gorm.DB) *gorm.DB {
 			return db.Order("created_at asc")
@@ -71,147 +71,10 @@ func (s *Service) queryOpsInDrWithAcc(drID uint) (ops []db.ArtifactTenantOperati
 	return
 }
 
-// generate source tenant, included routes and nodes from included tenants
-func (s *Service) SourceAndRoute(ctx context.Context, includedTenants []db.CpiTenant) (sorceTenant *db.CpiTenant, includedRoutes []db.TransportRoute, includedNodes []db.TransportNode, err error) {
-	var transportRoutes []db.TransportRoute
-	tmsClient, _, err := s.TMS.Get(ctx)
-	if err != nil {
-		return
-	}
-	if transportRoutes, err = tmsClient.GetRoutes(ctx); err != nil {
-		return
-	}
-	var transportNodes []db.TransportNode
-	if transportNodes, err = tmsClient.GetNodes(ctx); err != nil {
-		return
-	}
-	nodeAll := make(map[uint]db.TransportNode) // all nodes map
-	for _, n := range transportNodes {
-		nodeAll[n.ID] = n
-	}
-
-	includedNodes = make([]db.TransportNode, 0)
-	includedRoutes = make([]db.TransportRoute, 0)
-
-	nodeIDs := make(map[uint]bool) // nodeid - tenant
-	for i := range includedTenants {
-		t := &includedTenants[i]
-		nodeIDs[t.TmsSourceNodeID] = true
-		includedNodes = append(includedNodes, nodeAll[t.TmsSourceNodeID])
-	}
-	targetNodeIDs := make(map[uint]bool) // to determine source node
-	for _, r := range transportRoutes {
-		if nodeIDs[r.SourceNodeID] && nodeIDs[r.TargetNodeID] {
-			includedRoutes = append(includedRoutes, r)
-			targetNodeIDs[r.TargetNodeID] = true
-		}
-	}
-	for i := range includedTenants {
-		t := &includedTenants[i]
-		if !targetNodeIDs[t.TmsSourceNodeID] {
-			sorceTenant = t
-			break
-		}
-	}
-
-	if sorceTenant == nil {
-		err = fmt.Errorf("could not find a starting (source) tenant among the selected tenants. Please make sure the selection begins with a source tenant and follows the transport routes")
-		return
-	}
-
-	// Connectivity check: every included tenant must be reachable from the single
-	// source via routes internal to the included set, i.e. all included tenants
-	// lie on one connected transport chain. This rejects gapped/disconnected
-	// selections (e.g. skipping an intermediate hop, or two unrelated sources)
-	// that would otherwise silently produce a rule with a broken delivery chain.
-	adj := make(map[uint][]uint, len(includedRoutes))
-	for _, r := range includedRoutes {
-		adj[r.SourceNodeID] = append(adj[r.SourceNodeID], r.TargetNodeID)
-	}
-	reachable := map[uint]bool{sorceTenant.TmsSourceNodeID: true}
-	queue := []uint{sorceTenant.TmsSourceNodeID}
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-		for _, next := range adj[curr] {
-			if !reachable[next] {
-				reachable[next] = true
-				queue = append(queue, next)
-			}
-		}
-	}
-	for i := range includedTenants {
-		t := &includedTenants[i]
-		if !reachable[t.TmsSourceNodeID] {
-			err = fmt.Errorf("tenant %q is not on the same delivery chain as the source tenant %q. Please select only tenants that are connected to the source through transport routes", t.Name, sorceTenant.Name)
-			return
-		}
-	}
-	return
-}
-
-// downstreamfromSource returns all downstream routes and nodes reachable from a source node (BFS).
-// It avoids cycles and duplicate routes/nodes.
-// NOTE: the source node itself is NOT included in the returned targetNodes.
-func downstreamfromSource(sourceNodeID uint, transportNodes []db.TransportNode, transportRoutes []db.TransportRoute) (targetRoutes []db.TransportRoute, targetNodes []db.TransportNode) {
-	if sourceNodeID == 0 || len(transportRoutes) == 0 {
-		return
-	}
-
-	// Build node lookup
-	nodeMap := make(map[uint]db.TransportNode, len(transportNodes))
-	for _, n := range transportNodes {
-		nodeMap[n.ID] = n
-	}
-
-	// Adjacency: sourceNodeID -> routes originating there
-	adj := make(map[uint][]db.TransportRoute)
-	for _, r := range transportRoutes {
-		adj[r.SourceNodeID] = append(adj[r.SourceNodeID], r)
-	}
-
-	if _, ok := nodeMap[sourceNodeID]; !ok {
-		return
-	}
-
-	visitedNodes := make(map[uint]bool)
-	visitedNodes[sourceNodeID] = true
-	visitedRoutes := make(map[uint]bool)
-
-	queue := []uint{sourceNodeID}
-
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-
-		for _, r := range adj[curr] {
-			// Skip duplicate route
-			if visitedRoutes[r.ID] {
-				continue
-			}
-			visitedRoutes[r.ID] = true
-			targetRoutes = append(targetRoutes, r)
-
-			// Enqueue target node if not seen
-			if visitedNodes[r.TargetNodeID] {
-				continue
-			}
-			if trNode, ok := nodeMap[r.TargetNodeID]; ok {
-				targetNodes = append(targetNodes, trNode)
-				visitedNodes[r.TargetNodeID] = true
-				queue = append(queue, r.TargetNodeID)
-			}
-		}
-	}
-
-	return
-}
-
 func (s *Service) GetDeliveryRuleWithAcc(drRuleID uint) (db.DeliveryRule, error) {
 	var rule db.DeliveryRule
 	if err := s.DB.
-		Preload("IncludedTenants").
-		Preload("ExcludedTenants").
+		Preload("Topology").
 		First(&rule, drRuleID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return rule, fmt.Errorf("delivery rule %d not found", drRuleID)
@@ -219,26 +82,6 @@ func (s *Service) GetDeliveryRuleWithAcc(drRuleID uint) (db.DeliveryRule, error)
 		return rule, fmt.Errorf("failed to get delivery rule %d: %s", drRuleID, err)
 	}
 	return rule, nil
-}
-
-// generate route info for delivery rule. determine source tenant, TMS target routes and nodes
-func (s *Service) GenRouteForRule(ctx context.Context, ruleID uint) (err error) {
-	rule, err := s.GetDeliveryRuleWithAcc(ruleID)
-	if err != nil {
-		return
-	}
-	sourceTenant, targetRoutes, targetNodes, err := s.SourceAndRoute(ctx, rule.IncludedTenants)
-	if err != nil {
-		return
-	}
-	rule.TargetNodes, rule.TargetRoutes = targetNodes, targetRoutes
-	rule.SourceTenantID = sourceTenant.ID
-
-	if err := s.DB.Save(&rule).Error; err != nil {
-		return err
-	}
-
-	return
 }
 
 func (s *Service) DeleteTenantOps(drID uint, opIDs []uint) error {
@@ -290,11 +133,16 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 		return nil, fmt.Errorf("failed to get delivery rule %d: %s", dr.DeliveryRuleID, err)
 	}
 
+	planTenants, err := s.ExecutionPlanTenants(ctx, dr.ExecutionPlan, true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load execution plan tenants for delivery request %d: %s", drID, err)
+	}
+
 	errOps := make(map[int]error) // keyed by slice index; op.ID is 0 before DB insert
 	for i := range ops {
 		op := &ops[i]
 
-		if err := s.DeliveryRuleCheck(ctx, op, &rule); err != nil {
+		if err := s.DeliveryRuleCheck(ctx, op, &rule, planTenants); err != nil {
 			errOps[i] = err
 			continue
 		}
@@ -346,13 +194,13 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 		}()
 	}
 
-	// Git sync all tenants (source + targets) for Code Compare readiness
+	// Git sync all execution plan members (source + targets) for Code Compare readiness
 	for i := range ops {
 		if ops[i].TenantID != sourceTenant.ID {
 			continue // only source ops have the artifact info we need
 		}
 		op := ops[i]
-		for _, t := range rule.IncludedTenants {
+		for _, t := range planTenants {
 			tenant := t
 			go func() {
 				if err := s.TriggerGitSync(context.WithoutCancel(ctx), op.ArtifactTechID, op.PackageID, op.ArtifactType, tenant.ID, &drID); err != nil {

@@ -26,6 +26,7 @@ type migrationEntry struct {
 var registry = []migrationEntry{
 	{"p0_tms_state_backfill", p0TmsStateBackfill},
 	{"p0_job_layer_backfill", p0JobLayerBackfill},
+	{"p2_drop_legacy_topology_columns", p2DropLegacyTopologyColumns},
 }
 
 // RunDataMigrations executes any pending data migrations.
@@ -127,6 +128,39 @@ func p0JobLayerBackfill(tx *gorm.DB) error {
 		Where("layer = ? OR layer IS NULL", "").
 		Update("layer", lifecycle.LayerBase).Error; err != nil {
 		return fmt.Errorf("backfill job layer: %w", err)
+	}
+	return nil
+}
+
+// p2DropLegacyTopologyColumns removes legacy rule topology columns, the two
+// tenant join tables, and cpi_tenants.group (RFC 032 P2 Decision 1, D33).
+// Idempotent and safe on fresh databases where those columns/tables never existed.
+//
+// Uses standard ALTER TABLE ... DROP COLUMN (guarded by HasColumn) because the
+// dropped columns are no longer declared on the Go structs, where GORM's
+// schema-driven DropColumn can skip or fail on removed fields.
+func p2DropLegacyTopologyColumns(tx *gorm.DB) error {
+	m := tx.Migrator()
+	if m.HasTable(&DeliveryRule{}) {
+		for _, col := range []string{"source_tenant_id", "target_nodes", "target_routes"} {
+			if m.HasColumn(&DeliveryRule{}, col) {
+				if err := tx.Exec(fmt.Sprintf(`ALTER TABLE "delivery_rules" DROP COLUMN %q`, col)).Error; err != nil {
+					return fmt.Errorf("drop delivery_rules.%s: %w", col, err)
+				}
+			}
+		}
+	}
+	for _, table := range []string{"included_tenants", "excluded_tenants"} {
+		if m.HasTable(table) {
+			if err := m.DropTable(table); err != nil {
+				return fmt.Errorf("drop table %s: %w", table, err)
+			}
+		}
+	}
+	if m.HasTable(&CpiTenant{}) && m.HasColumn(&CpiTenant{}, "group") {
+		if err := tx.Exec(`ALTER TABLE "cpi_tenants" DROP COLUMN "group"`).Error; err != nil {
+			return fmt.Errorf("drop cpi_tenants.group: %w", err)
+		}
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -24,6 +25,10 @@ func (h *Handler) TriggerVersionCompareHandler(ctx *gin.Context) {
 	triggeredBy := service.UserEmail(ctx)
 	result, err := h.svc.TriggerVersionCompare(uint(id), triggeredBy)
 	if err != nil {
+		if errors.Is(err, service.ErrRuleNoTopology) {
+			FailCode(ctx, http.StatusBadRequest, "RULE_NO_TOPOLOGY", err.Error())
+			return
+		}
 		Fail(ctx, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -160,8 +165,17 @@ func (h *Handler) HandleCreateDRFromMismatch(ctx *gin.Context) {
 	user := service.UserID(ctx)
 	resp, err := h.svc.CreateDRFromMismatch(ctx.Request.Context(), uint(id), req, user)
 	if err != nil {
+		var blocked *service.ExecutionPlanBlockedError
 		errMsg := err.Error()
 		switch {
+		case errors.Is(err, service.ErrRuleNoTopology):
+			FailCode(ctx, http.StatusBadRequest, "RULE_NO_TOPOLOGY", errMsg)
+		case errors.Is(err, service.ErrSnapshotSourceMismatch):
+			FailCode(ctx, http.StatusBadRequest, "SNAPSHOT_EXPIRED", errMsg)
+		case errors.As(err, &blocked):
+			FailCodeErrors(ctx, http.StatusBadRequest, "EXECUTION_PLAN_BLOCKED", blocked.Error(), blocked.Issues)
+		case errors.Is(err, service.ErrTopologyNotFound):
+			FailCode(ctx, http.StatusBadRequest, "TOPOLOGY_NOT_FOUND", errMsg)
 		case strings.Contains(errMsg, "not found"):
 			Fail(ctx, http.StatusNotFound, errMsg)
 		case strings.Contains(errMsg, "completedAt mismatch"):

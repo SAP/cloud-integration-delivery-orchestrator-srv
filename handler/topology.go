@@ -18,6 +18,7 @@ import (
 	"mime"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -27,13 +28,42 @@ import (
 
 const maxTopologyBody = 1 << 20
 
+// topologyResponse is the standard HTTP representation of an active topology
+// (shared by list and detail endpoints, without duplicating derived fields
+// from document such as description, transportMode or stageCount).
+type topologyResponse struct {
+	ID                uint              `json:"id"`
+	Name              string            `json:"name"`
+	CurrentRevision   int               `json:"currentRevision"`
+	Document          topology.Document `json:"document"`
+	ReferencedByRules []string          `json:"referencedByRules"`
+	UpdatedBy         string            `json:"updatedBy"`
+	UpdatedAt         time.Time         `json:"updatedAt"`
+}
+
+func toTopologyResponse(c service.CurrentTopology) topologyResponse {
+	return topologyResponse{
+		ID:                c.Topology.ID,
+		Name:              c.Topology.Name,
+		CurrentRevision:   c.Topology.CurrentRevision,
+		Document:          topology.NewDocument(c.Revision.Definition),
+		ReferencedByRules: c.ReferencedByRules,
+		UpdatedBy:         c.Topology.UpdatedBy,
+		UpdatedAt:         c.Topology.UpdatedAt,
+	}
+}
+
 func (h *Handler) ListTopologies(ctx *gin.Context) {
-	list, err := h.svc.ListTopologies(ctx.Request.Context())
+	items, err := h.svc.ListTopologies(ctx.Request.Context())
 	if err != nil {
 		Fail(ctx, http.StatusInternalServerError, err.Error())
 		return
 	}
-	OK(ctx, list)
+	out := make([]topologyResponse, 0, len(items))
+	for _, item := range items {
+		out = append(out, toTopologyResponse(item))
+	}
+	OK(ctx, out)
 }
 
 func (h *Handler) GetTopology(ctx *gin.Context) {
@@ -41,12 +71,18 @@ func (h *Handler) GetTopology(ctx *gin.Context) {
 	if !ok {
 		return
 	}
-	detail, err := h.svc.GetTopology(ctx.Request.Context(), id)
+	cur, plan, err := h.svc.GetTopology(ctx.Request.Context(), id)
 	if err != nil {
 		failTopology(ctx, err, nil)
 		return
 	}
-	OK(ctx, detail)
+	OK(ctx, struct {
+		topologyResponse
+		topology.PlanResult
+	}{
+		topologyResponse: toTopologyResponse(cur),
+		PlanResult:       plan,
+	})
 }
 
 func (h *Handler) ListTopologyRevisions(ctx *gin.Context) {
@@ -59,7 +95,16 @@ func (h *Handler) ListTopologyRevisions(ctx *gin.Context) {
 		failTopology(ctx, err, nil)
 		return
 	}
-	OK(ctx, revs)
+	type revisionItem struct {
+		Revision  int       `json:"revision"`
+		CreatedBy string    `json:"createdBy"`
+		CreatedAt time.Time `json:"createdAt"`
+	}
+	out := make([]revisionItem, 0, len(revs))
+	for _, r := range revs {
+		out = append(out, revisionItem{Revision: r.Revision, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt})
+	}
+	OK(ctx, out)
 }
 
 func (h *Handler) GetTopologyRevision(ctx *gin.Context) {
@@ -204,6 +249,8 @@ func failTopology(ctx *gin.Context, err error, details any) {
 		FailCodeErrors(ctx, http.StatusConflict, "TOPOLOGY_REVISION_CONFLICT", err.Error(), details)
 	case errors.Is(err, service.ErrTopologyNameExists):
 		FailCode(ctx, http.StatusConflict, "TOPOLOGY_NAME_EXISTS", err.Error())
+	case errors.Is(err, service.ErrTopologyInUse):
+		FailCode(ctx, http.StatusConflict, "TOPOLOGY_IN_USE", err.Error())
 	default:
 		Fail(ctx, http.StatusInternalServerError, err.Error())
 	}

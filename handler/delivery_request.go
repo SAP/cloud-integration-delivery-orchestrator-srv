@@ -18,37 +18,64 @@ import (
 )
 
 func (h *Handler) CreateDr(c *gin.Context) {
-	var dr db.DeliveryRequest
-	var err error
-	if err = c.ShouldBindJSON(&dr); err != nil {
+	var req struct {
+		Name           string `json:"Name"`
+		Description    string `json:"Description"`
+		JiraLink       string `json:"JiraLink"`
+		DeliveryRuleID uint   `json:"DeliveryRuleID"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		Fail(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	if dr.DeliveryRule.ID == 0 {
+	if req.DeliveryRuleID == 0 {
 		Fail(c, http.StatusBadRequest, "missing delivery rule")
 		return
 	}
-	if dr.Name == "" {
+	if req.Name == "" {
 		Fail(c, http.StatusBadRequest, "missing name")
 		return
 	}
 
-	if err := checkJIRA(dr.JiraLink, dr.DeliveryRule); err != nil {
+	rule, err := h.svc.GetDeliveryRuleWithAcc(req.DeliveryRuleID)
+	if err != nil {
 		Fail(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	var rule db.DeliveryRule
-	if rule, err = h.svc.GetDeliveryRuleWithAcc(dr.DeliveryRule.ID); err != nil {
-		Fail(c, http.StatusInternalServerError, fmt.Errorf("failed to generate target routes and nodes: %s", err).Error())
+	if err := checkJIRA(req.JiraLink, rule); err != nil {
+		Fail(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	dr.SourceTenantID = rule.SourceTenantID
-	dr.DeliveryRuleID = rule.ID
 
-	dr.AggregateStatus = lifecycle.AggPending
+	plan, sourceTenantID, err := h.svc.PlanExecutionForRule(c.Request.Context(), &rule)
+	if err != nil {
+		var blocked *service.ExecutionPlanBlockedError
+		switch {
+		case errors.Is(err, service.ErrRuleNoTopology):
+			FailCode(c, http.StatusBadRequest, "RULE_NO_TOPOLOGY", err.Error())
+		case errors.Is(err, service.ErrTopologyNotFound):
+			FailCode(c, http.StatusBadRequest, "TOPOLOGY_NOT_FOUND", err.Error())
+		case errors.As(err, &blocked):
+			FailCodeErrors(c, http.StatusBadRequest, "EXECUTION_PLAN_BLOCKED", blocked.Error(), blocked.Issues)
+		default:
+			Fail(c, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
 
 	user := service.UserID(c)
-	dr.CreatedBy, dr.UpdatedBy = user, user
+	dr := db.DeliveryRequest{
+		Name:            req.Name,
+		Description:     req.Description,
+		JiraLink:        req.JiraLink,
+		SourceTenantID:  sourceTenantID,
+		DeliveryRuleID:  rule.ID,
+		DeliveryRule:    rule,
+		ExecutionPlan:   plan,
+		AggregateStatus: lifecycle.AggPending,
+		CreatedBy:       user,
+		UpdatedBy:       user,
+	}
 
 	if err := h.svc.CreateDeliveryRequest(&dr); err != nil {
 		Fail(c, http.StatusInternalServerError, err.Error())
@@ -138,6 +165,7 @@ func (h *Handler) GetAllDr(c *gin.Context) {
 
 	var drList []db.DeliveryRequest
 	if err := query.
+		Omit("execution_plan").
 		Offset((page - 1) * pageSize).
 		Limit(pageSize).
 		Find(&drList).Error; err != nil {

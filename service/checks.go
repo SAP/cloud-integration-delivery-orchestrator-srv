@@ -13,7 +13,7 @@ import (
 	"github.com/gobwas/glob"
 )
 
-func (s *Service) DeliveryRuleCheck(ctx context.Context, op *db.ArtifactTenantOperation, rule *db.DeliveryRule) error {
+func (s *Service) DeliveryRuleCheck(ctx context.Context, op *db.ArtifactTenantOperation, rule *db.DeliveryRule, targetTenants []db.CpiTenant) error {
 	// First priority: reject draft (Active) versions
 	if err := checkDraftVersion(op); err != nil {
 		return err
@@ -22,12 +22,13 @@ func (s *Service) DeliveryRuleCheck(ctx context.Context, op *db.ArtifactTenantOp
 	if err := checkVersionPattern(op, rule); err != nil {
 		return err
 	}
-	// Third: version downgrade check per target tenant
-	for _, tenant := range rule.IncludedTenants {
+	// Third: version downgrade check per target tenant in the execution plan
+	for i := range targetTenants {
+		tenant := &targetTenants[i]
 		if op.TenantID == tenant.ID {
 			continue
 		}
-		if err := s.checkVersionDowngradeInTenant(ctx, op, &tenant); err != nil {
+		if err := s.checkVersionDowngradeInTenant(ctx, op, tenant); err != nil {
 			return err
 		}
 	}

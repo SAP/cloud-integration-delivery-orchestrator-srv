@@ -120,11 +120,11 @@ func TestCreateTopology_DryRunAndApply(t *testing.T) {
 		t.Fatalf("revision stored wrong: %+v", rev)
 	}
 
-	detail, err := f.svc.GetTopology(ctx, p.TopologyID)
-	if err != nil || detail.Document.Stages[0].Members.Tenants[0] != "p1-src" {
-		t.Fatalf("detail: %v %+v", err, detail.Document)
+	cur, plan, err := f.svc.GetTopology(ctx, p.TopologyID)
+	if err != nil || cur.Revision.Definition.Stages[0].Members.Tenants[0] != "p1-src" {
+		t.Fatalf("detail: %v %+v", err, cur.Revision.Definition)
 	}
-	if got := detail.Plan.Stages[1].Members; len(got) != 1 || got[0].Tenant != "p1-prod-a" {
+	if got := plan.Plan.Stages[1].Members; len(got) != 1 || got[0].Tenant != "p1-prod-a" {
 		t.Fatalf("plan members %+v", got)
 	}
 }
@@ -235,7 +235,7 @@ func TestTopologyPreviewRevisionIsShared(t *testing.T) {
 			t.Fatalf("update apply: %v %+v", err, applied)
 		}
 		stored, err := f.svc.loadTopology(ctx, created.TopologyID)
-		if err != nil || stored.row.CurrentRevision != applied.Revision || stored.rev.Revision != applied.Revision {
+		if err != nil || stored.Topology.CurrentRevision != applied.Revision || stored.Revision.Revision != applied.Revision {
 			t.Fatalf("stored revision differs from preview: %v %+v", err, stored)
 		}
 		noop, err := f.svc.UpdateTopology(ctx, created.TopologyID, applied.Revision, input, "bob", false)
@@ -316,7 +316,7 @@ func TestDeleteTopology(t *testing.T) {
 	if err := testDB.Where("topology_id = ?", id).First(&revision).Error; err != nil || revision.CreatedBy != "alice" || revisionCount(t, id) != 1 {
 		t.Fatalf("deletion must preserve revision history: %+v (%v)", revision, err)
 	}
-	if _, err := f.svc.GetTopology(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
+	if _, _, err := f.svc.GetTopology(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
 		t.Fatalf("want not found, got %v", err)
 	}
 	if err := f.svc.DeleteTopology(ctx, id, "carol"); !errors.Is(err, ErrTopologyNotFound) {
@@ -328,7 +328,7 @@ func TestDeleteTopology(t *testing.T) {
 	}
 	// The name can be reused after soft delete; the deleted topology stays hidden.
 	f.create(p1TopoYAML)
-	if list, _ := f.svc.ListTopologies(ctx); len(list) != 1 || list[0].ID == id {
+	if list, _ := f.svc.ListTopologies(ctx); len(list) != 1 || list[0].Topology.ID == id {
 		t.Fatalf("list after recreate: %+v", list)
 	}
 	if _, err := f.svc.ListTopologyRevisions(ctx, id); !errors.Is(err, ErrTopologyNotFound) {
@@ -414,11 +414,11 @@ func TestUpdateTopology_Rename(t *testing.T) {
 	if err != nil || p.Revision != 2 {
 		t.Fatalf("rename to a deleted topology's name: %v %+v", err, p)
 	}
-	if d, _ := f.svc.GetTopology(ctx, id); d.Name != "p1-gone" || d.Plan.Origin.TopologyName != "p1-gone" {
-		t.Fatalf("detail after rename: %+v", d.TopologySummary)
+	if cur, plan, _ := f.svc.GetTopology(ctx, id); cur.Topology.Name != "p1-gone" || plan.Plan.Origin.TopologyName != "p1-gone" {
+		t.Fatalf("detail after rename: %+v", cur)
 	}
-	if d, _ := f.svc.GetTopology(ctx, other); d.Name != "p1-other" {
-		t.Fatalf("other topology changed: %+v", d.TopologySummary)
+	if cur, _, _ := f.svc.GetTopology(ctx, other); cur.Topology.Name != "p1-other" {
+		t.Fatalf("other topology changed: %+v", cur)
 	}
 }
 
@@ -432,7 +432,7 @@ func TestListTopologies_CurrentRevisionOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, err := f.svc.ListTopologies(ctx)
-	if err != nil || len(list) != 1 || list[0].CurrentRevision != 2 || list[0].Description != "second" {
+	if err != nil || len(list) != 1 || list[0].Topology.CurrentRevision != 2 || list[0].Revision.Definition.Description != "second" {
 		t.Fatalf("list: %v %+v", err, list)
 	}
 }
@@ -587,9 +587,9 @@ func TestTenantLabels_PrefixedKeys(t *testing.T) {
 	if err != nil || applied.Labels[prefixed] != "p1prod" || len(applied.Labels) != 1 {
 		t.Fatalf("prefixed labels must apply without normalization: %+v (%v)", applied, err)
 	}
-	detail, err := f.svc.GetTopology(ctx, topologyID)
-	if err != nil || detail.Plan == nil || len(detail.Plan.Stages[1].Members) != 1 || detail.Plan.Stages[1].Members[0].TenantID != tenantID {
-		t.Fatalf("prefixed selector must resolve the stored labels: %+v (%v)", detail.Plan, err)
+	_, detailPlan, err := f.svc.GetTopology(ctx, topologyID)
+	if err != nil || detailPlan.Plan == nil || len(detailPlan.Plan.Stages[1].Members) != 1 || detailPlan.Plan.Stages[1].Members[0].TenantID != tenantID {
+		t.Fatalf("prefixed selector must resolve the stored labels: %+v (%v)", detailPlan.Plan, err)
 	}
 	usage, err := f.svc.LabelUsage(ctx)
 	if err != nil || len(usage) != 1 || usage[0].Key != prefixed || len(usage[0].Values) != 1 || usage[0].Values[0].Value != "p1prod" || usage[0].Values[0].Count != 1 {
@@ -669,8 +669,8 @@ func TestTenantLabels_PlanAndApply(t *testing.T) {
 	testDB.Where("name = ?", "p1-other").First(&other)
 	other.Labels = map[string]string{"tier": "p1prod", "zone": "p1z"}
 	testDB.Model(&other).Select("labels").Updates(&other)
-	if d, err := f.svc.GetTopology(ctx, id); err != nil || !hasWarning(d.Violations, topology.ErrTenantInManyStages) {
-		t.Fatalf("setup: p1-other should violate I4: %v %+v", err, d.Violations)
+	if _, plan, err := f.svc.GetTopology(ctx, id); err != nil || !hasWarning(plan.Violations, topology.ErrTenantInManyStages) {
+		t.Fatalf("setup: p1-other should violate I4: %v %+v", err, plan.Violations)
 	}
 	if res, err = f.svc.PlanTenantLabels(ctx, tid, map[string]string{"tier": "p1prod"}); err != nil || len(res.Violations) != 0 {
 		t.Fatalf("other tenant's violation leaked: %v %+v", err, res.Violations)
@@ -682,12 +682,6 @@ func TestTenantLabels_PlanAndApply(t *testing.T) {
 	}
 	if _, err := f.svc.PlanTenantLabels(ctx, 999999, nil); !errors.Is(err, ErrTenantNotFound) {
 		t.Fatalf("want not found, got %v", err)
-	}
-
-	// Labels never touch Group.
-	testDB.First(&stored, tid)
-	if stored.Group != "" {
-		t.Fatalf("group changed: %q", stored.Group)
 	}
 }
 
@@ -918,6 +912,59 @@ func TestTenantLabels_TmsUnreadableWarning(t *testing.T) {
 	}
 }
 
+func TestTopology_RuleReferencesAndDeleteProtection(t *testing.T) {
+	f := newTopoFixture(t, nil)
+	f.tenant("p1-src", 0, nil)
+	f.tenant("p1-prod", 0, map[string]string{"tier": "p1prod"})
+	topoID := f.create(p1TopoYAML).TopologyID
+
+	r1 := db.DeliveryRule{Name: "p2-rule-b", VersionPattern: "1.*.*", TopologyID: &topoID, Active: true}
+	r2 := db.DeliveryRule{Name: "p2-rule-a", VersionPattern: "2.*.*", TopologyID: &topoID, Active: true}
+	if err := testDB.Create(&r1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.Create(&r2).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		testDB.Unscoped().Delete(&db.DeliveryRule{}, r1.ID)
+		testDB.Unscoped().Delete(&db.DeliveryRule{}, r2.ID)
+	})
+
+	ctx := context.Background()
+	list, err := f.svc.ListTopologies(ctx)
+	if err != nil || len(list) != 1 || len(list[0].ReferencedByRules) != 2 ||
+		list[0].ReferencedByRules[0] != "p2-rule-a" || list[0].ReferencedByRules[1] != "p2-rule-b" {
+		t.Fatalf("ListTopologies referencedByRules: %v %+v", err, list)
+	}
+
+	cur, _, err := f.svc.GetTopology(ctx, topoID)
+	if err != nil || len(cur.ReferencedByRules) != 2 {
+		t.Fatalf("GetTopology referencedByRules: %v %+v", err, cur.ReferencedByRules)
+	}
+
+	preview, err := f.svc.UpdateTopology(ctx, topoID, 1, yamlInput(t, p1TopoYAML), "bob", true)
+	if err != nil || preview.ReferencedRuleCount != 2 {
+		t.Fatalf("UpdateTopology dryRun referencedRuleCount: %v %+v", err, preview)
+	}
+
+	// Deletion must be rejected and leave updated_by untouched.
+	if err := f.svc.DeleteTopology(ctx, topoID, "deleter"); !errors.Is(err, ErrTopologyInUse) {
+		t.Fatalf("expected ErrTopologyInUse, got %v", err)
+	}
+	var stored db.DeliveryTopology
+	if err := testDB.First(&stored, topoID).Error; err != nil || stored.UpdatedBy == "deleter" {
+		t.Fatalf("rejected delete mutated topology: %v %+v", err, stored)
+	}
+
+	// Soft-deleting the referencing rules unblocks deletion.
+	testDB.Delete(&db.DeliveryRule{}, r1.ID)
+	testDB.Delete(&db.DeliveryRule{}, r2.ID)
+	if err := f.svc.DeleteTopology(ctx, topoID, "deleter"); err != nil {
+		t.Fatalf("DeleteTopology after rules deleted failed: %v", err)
+	}
+}
+
 func hasWarning(ws []topology.Issue, code topology.IssueCode) bool {
 	for _, w := range ws {
 		if w.Code == code {
@@ -927,17 +974,20 @@ func hasWarning(ws []topology.Issue, code topology.IssueCode) bool {
 	return false
 }
 
-// ── no runtime readers in P1 ────────────────────────────────────────────────
+// ── no legacy rule / tenant group reads after P2 cutover ────────────────────
 
-func TestDeliveryPathDoesNotReadTopology(t *testing.T) {
+func TestDeliveryPathHasNoLegacyRuleReads(t *testing.T) {
+	legacyTokens := []string{"IncludedTenants", "ExcludedTenants", "TargetNodes", "TargetRoutes", ".Group"}
 	for _, f := range []string{"sync_status.go", "deliver.go", "approve.go", "dr.go", "checks.go", "version_compare.go"} {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
 		src := string(b)
-		if strings.Contains(src, "pkg/topology") || strings.Contains(src, "DeliveryTopology") {
-			t.Fatalf("%s references the topology model; P1 must not have runtime readers", f)
+		for _, tok := range legacyTokens {
+			if strings.Contains(src, tok) {
+				t.Fatalf("%s still references legacy token %q after P2 cutover", f, tok)
+			}
 		}
 	}
 }

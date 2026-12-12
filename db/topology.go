@@ -86,3 +86,82 @@ const (
 	ThresholdAtLeastN Threshold = "AT_LEAST_N"
 	ThresholdAny      Threshold = "ANY"
 )
+
+// ── Execution plan types (RFC 032 02 §2.4, P2 Decision 2) ───────────────────
+// Placed in db so DeliveryRequest can embed *ExecutionPlan without creating a
+// db <-> pkg/topology import cycle; pkg/topology re-exports these via aliases.
+
+// IssueCode identifies a structural error, a warning or a DR-creation rejection.
+type IssueCode string
+
+// Issue is a structural error, a warning or a rejection. Path points into the
+// document (e.g. "stages[2].members.tenants[0]" or "line 7").
+type Issue struct {
+	Code    IssueCode `json:"code"`
+	Path    string    `json:"path,omitempty"`
+	Stage   string    `json:"stage,omitempty"`
+	Tenants []string  `json:"tenants,omitempty"`
+	Message string    `json:"message"`
+}
+
+// Origin identifies the topology revision and timestamp that produced a plan.
+type Origin struct {
+	TopologyID   uint      `json:"topologyId"`
+	TopologyName string    `json:"topologyName"`
+	Revision     int       `json:"revision"`
+	GeneratedAt  time.Time `json:"generatedAt"`
+}
+
+// ExecutionPlan is the output of plan (02 §2.4) stored on a DeliveryRequest.
+type ExecutionPlan struct {
+	PlanVersion   int           `json:"planVersion"`
+	Origin        Origin        `json:"origin"`
+	TransportMode TransportMode `json:"transportMode"`
+	Stages        []PlanStage   `json:"stages"`
+	Report        Report        `json:"report"`
+}
+
+// Role distinguishes the source stage from the other stages in a plan.
+type Role string
+
+const (
+	RoleSource Role = "SOURCE"
+	RoleStage  Role = "STAGE"
+)
+
+type PlanStage struct {
+	Name     string       `json:"name"`
+	Role     Role         `json:"role"`
+	Upstream string       `json:"upstream,omitempty"`
+	Entry    *StageEntry  `json:"entry,omitempty"`
+	Exit     *StageExit   `json:"exit,omitempty"`
+	Members  []PlanMember `json:"members"`
+}
+
+type PlanMember struct {
+	TenantID uint   `json:"tenantId"`
+	Tenant   string `json:"tenant"`
+}
+
+type Report struct {
+	Excluded []Exclusion `json:"excluded,omitempty"`
+	Warnings []Issue     `json:"warnings,omitempty"`
+}
+
+// Cause is why a matched tenant is not a plan member (02 §2.4).
+type Cause string
+
+const (
+	CauseSpecExclude Cause = "SPEC_EXCLUDE"
+	CauseNotReady    Cause = "NOT_READY"
+	CauseUnreachable Cause = "UNREACHABLE"
+	CauseNotFound    Cause = "NOT_FOUND"
+)
+
+type Exclusion struct {
+	Stage    string `json:"stage"`
+	TenantID uint   `json:"tenantId,omitempty"` // absent for NOT_FOUND
+	Tenant   string `json:"tenant"`
+	Cause    Cause  `json:"cause"`
+	Detail   string `json:"detail,omitempty"`
+}

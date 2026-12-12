@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -22,6 +23,7 @@ var (
 	ErrTopologyInvalid          = errors.New("topology definition is invalid")
 	ErrTopologyNameExists       = errors.New("topology name already exists")
 	ErrTopologyRevisionConflict = errors.New("topology has been modified by someone else")
+	ErrTopologyInUse            = errors.New("topology is referenced by delivery rules")
 )
 
 // TmsReasonReadFailed: Central TMS is loaded but reading nodes / routes failed.
@@ -45,40 +47,15 @@ type TopologyPreview struct {
 	Name       string `json:"name"`
 	// Target revision computed by previewTopology: predicted in dry-run, stored
 	// after a successful apply. Zero means the target could not be computed.
-	Revision int              `json:"revision,omitempty"`
-	Changed  bool             `json:"changed"`  // definition differs from the current revision
-	Warnings []topology.Issue `json:"warnings"` // decode warnings; plan warnings are in plan.report
+	Revision            int              `json:"revision,omitempty"`
+	Changed             bool             `json:"changed"`             // definition differs from the current revision
+	ReferencedRuleCount int              `json:"referencedRuleCount"` // active rules referencing this topology (05 §3)
+	Warnings            []topology.Issue `json:"warnings"`            // decode warnings; plan warnings are in plan.report
 	topology.PlanResult
 	Changes []topology.PlanChange `json:"changes"`
 
 	def  topology.Definition
 	hash string
-}
-
-// TopologySummary is a list entry.
-type TopologySummary struct {
-	ID              uint             `json:"id"`
-	Name            string           `json:"name"`
-	Description     string           `json:"description"`
-	TransportMode   db.TransportMode `json:"transportMode"`
-	CurrentRevision int              `json:"currentRevision"`
-	StageCount      int              `json:"stageCount"`
-	UpdatedBy       string           `json:"updatedBy"`
-	UpdatedAt       time.Time        `json:"updatedAt"`
-}
-
-// TopologyDetail is the current document plus a live plan of the current revision.
-type TopologyDetail struct {
-	TopologySummary
-	Document topology.Document `json:"document"`
-	topology.PlanResult
-}
-
-// TopologyRevisionInfo is a version history entry.
-type TopologyRevisionInfo struct {
-	Revision  int       `json:"revision"`
-	CreatedBy string    `json:"createdBy"`
-	CreatedAt time.Time `json:"createdAt"`
 }
 
 // ── environment snapshot ────────────────────────────────────────────────────
@@ -151,52 +128,78 @@ func (s *Service) CentralTmsUnavailableReason(ctx context.Context) string {
 
 // ── read ────────────────────────────────────────────────────────────────────
 
-type currentTopology struct {
-	row db.DeliveryTopology
-	rev db.DeliveryTopologyRevision
+// CurrentTopology pairs an active topology row with its current immutable
+// revision and (when populated by read endpoints) the names of active delivery
+// rules referencing it.
+type CurrentTopology struct {
+	Topology          db.DeliveryTopology
+	Revision          db.DeliveryTopologyRevision
+	ReferencedByRules []string
 }
 
 // loadTopology reads the topology row and then its current revision. No
 // transaction is needed: revisions are insert-only, so the revision the row
 // pointed to when it was read still exists unchanged.
-func (s *Service) loadTopology(ctx context.Context, id uint) (*currentTopology, error) {
+func (s *Service) loadTopology(ctx context.Context, id uint) (*CurrentTopology, error) {
 	tx := s.DB.WithContext(ctx)
-	var cur currentTopology
-	if err := tx.First(&cur.row, id).Error; err != nil {
+	var cur CurrentTopology
+	if err := tx.First(&cur.Topology, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrTopologyNotFound
 		}
 		return nil, err
 	}
-	if err := tx.Where("topology_id = ? AND revision = ?", id, cur.row.CurrentRevision).
-		First(&cur.rev).Error; err != nil {
+	if err := tx.Where("topology_id = ? AND revision = ?", id, cur.Topology.CurrentRevision).
+		First(&cur.Revision).Error; err != nil {
 		return nil, fmt.Errorf("load current revision of topology %d: %w", id, err)
 	}
 	return &cur, nil
 }
 
-func summary(row db.DeliveryTopology, def topology.Definition) TopologySummary {
-	return TopologySummary{
-		ID: row.ID, Name: row.Name, Description: def.Description, TransportMode: def.TransportMode,
-		CurrentRevision: row.CurrentRevision, StageCount: len(def.Stages),
-		UpdatedBy: row.UpdatedBy, UpdatedAt: row.UpdatedAt,
+func (s *Service) rulesByTopology(ctx context.Context, ids []uint) (map[uint][]string, error) {
+	out := make(map[uint][]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
 	}
-}
-
-func (s *Service) ListTopologies(ctx context.Context) ([]TopologySummary, error) {
-	cur, err := s.currentTopologies(ctx)
-	if err != nil {
+	var rules []db.DeliveryRule
+	if err := s.DB.WithContext(ctx).
+		Select("name", "topology_id").
+		Where("topology_id IN ?", ids).
+		Order("name").
+		Find(&rules).Error; err != nil {
 		return nil, err
 	}
-	out := make([]TopologySummary, 0, len(cur))
-	for _, c := range cur {
-		out = append(out, summary(c.row, c.rev.Definition))
+	for _, r := range rules {
+		if r.TopologyID != nil {
+			out[*r.TopologyID] = append(out[*r.TopologyID], r.Name)
+		}
 	}
 	return out, nil
 }
 
+// ListTopologies returns every active topology (ordered by name) paired with
+// its current revision and referencing rule names.
+func (s *Service) ListTopologies(ctx context.Context) ([]CurrentTopology, error) {
+	cur, err := s.currentTopologies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]uint, 0, len(cur))
+	for _, c := range cur {
+		ids = append(ids, c.Topology.ID)
+	}
+	refs, err := s.rulesByTopology(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range cur {
+		cur[i].ReferencedByRules = nonNil(refs[cur[i].Topology.ID])
+	}
+	return cur, nil
+}
+
 // currentTopologies returns every active topology with its current revision, ordered by name.
-func (s *Service) currentTopologies(ctx context.Context) ([]currentTopology, error) {
+func (s *Service) currentTopologies(ctx context.Context) ([]CurrentTopology, error) {
 	var rows []db.DeliveryTopology
 	if err := s.DB.WithContext(ctx).Order("name").Find(&rows).Error; err != nil {
 		return nil, err
@@ -218,35 +221,39 @@ func (s *Service) currentTopologies(ctx context.Context) ([]currentTopology, err
 	for _, r := range revs {
 		byKey[[2]int{int(r.TopologyID), r.Revision}] = r
 	}
-	out := make([]currentTopology, 0, len(rows))
+	out := make([]CurrentTopology, 0, len(rows))
 	for _, row := range rows {
 		rev, ok := byKey[[2]int{int(row.ID), row.CurrentRevision}]
 		if !ok {
 			return nil, fmt.Errorf("topology %d: current revision %d missing", row.ID, row.CurrentRevision)
 		}
-		out = append(out, currentTopology{row: row, rev: rev})
+		out = append(out, CurrentTopology{Topology: row, Revision: rev})
 	}
 	return out, nil
 }
 
-func (s *Service) GetTopology(ctx context.Context, id uint) (TopologyDetail, error) {
+// GetTopology returns the topology's current state and a live plan for its
+// current revision.
+func (s *Service) GetTopology(ctx context.Context, id uint) (CurrentTopology, topology.PlanResult, error) {
 	cur, err := s.loadTopology(ctx, id)
 	if err != nil {
-		return TopologyDetail{}, err
+		return CurrentTopology{}, topology.PlanResult{}, err
 	}
-	def := cur.rev.Definition
+	refs, err := s.rulesByTopology(ctx, []uint{id})
+	if err != nil {
+		return CurrentTopology{}, topology.PlanResult{}, err
+	}
+	def := cur.Revision.Definition
 	env, err := s.TopologyEnv(ctx, def.TransportMode == db.TransportModeTMS)
 	if err != nil {
-		return TopologyDetail{}, err
+		return CurrentTopology{}, topology.PlanResult{}, err
 	}
-	return TopologyDetail{
-		TopologySummary: summary(cur.row, def),
-		Document:        topology.NewDocument(def),
-		PlanResult:      topology.Plan(def, env, originOf(cur.row.ID, cur.row.CurrentRevision, def)),
-	}, nil
+	plan := topology.Plan(def, env, originOf(cur.Topology.ID, cur.Topology.CurrentRevision, def))
+	cur.ReferencedByRules = nonNil(refs[id])
+	return *cur, plan, nil
 }
 
-func (s *Service) ListTopologyRevisions(ctx context.Context, id uint) ([]TopologyRevisionInfo, error) {
+func (s *Service) ListTopologyRevisions(ctx context.Context, id uint) ([]db.DeliveryTopologyRevision, error) {
 	if _, err := s.loadTopology(ctx, id); err != nil {
 		return nil, err
 	}
@@ -255,11 +262,7 @@ func (s *Service) ListTopologyRevisions(ctx context.Context, id uint) ([]Topolog
 		Where("topology_id = ?", id).Order("revision DESC").Find(&revs).Error; err != nil {
 		return nil, err
 	}
-	out := make([]TopologyRevisionInfo, 0, len(revs))
-	for _, r := range revs {
-		out = append(out, TopologyRevisionInfo{Revision: r.Revision, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt})
-	}
-	return out, nil
+	return revs, nil
 }
 
 // GetTopologyRevisionDocument returns the document of a revision (0 = current).
@@ -268,8 +271,8 @@ func (s *Service) GetTopologyRevisionDocument(ctx context.Context, id uint, revi
 	if err != nil {
 		return topology.Document{}, 0, err
 	}
-	rev := cur.rev
-	if revision != 0 && revision != cur.row.CurrentRevision {
+	rev := cur.Revision
+	if revision != 0 && revision != cur.Topology.CurrentRevision {
 		rev = db.DeliveryTopologyRevision{}
 		if err := s.DB.WithContext(ctx).Where("topology_id = ? AND revision = ?", id, revision).First(&rev).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -282,10 +285,30 @@ func (s *Service) GetTopologyRevisionDocument(ctx context.Context, id uint, revi
 }
 
 // DeleteTopology records the deleting actor and soft-deletes the topology in
-// one transaction. The conditional audit update also keeps a repeated delete
-// from overwriting the original deleting actor.
+// one transaction. Deletion is rejected with ErrTopologyInUse when any active
+// DeliveryRule references the topology (RFC 032 05 §4, P2 Decision 9).
+// The conditional audit update also keeps a repeated delete from overwriting
+// the original deleting actor.
 func (s *Service) DeleteTopology(ctx context.Context, id uint, user string) error {
 	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var topo db.DeliveryTopology
+		if err := tx.Select("id").First(&topo, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrTopologyNotFound
+			}
+			return err
+		}
+		var refs []db.DeliveryRule
+		if err := tx.Select("id", "name").Where("topology_id = ?", id).Order("name").Find(&refs).Error; err != nil {
+			return err
+		}
+		if len(refs) > 0 {
+			names := make([]string, 0, len(refs))
+			for _, r := range refs {
+				names = append(names, r.Name)
+			}
+			return fmt.Errorf("%w: %s", ErrTopologyInUse, strings.Join(names, ", "))
+		}
 		res := tx.Model(&db.DeliveryTopology{}).Where("id = ?", id).Update("updated_by", user)
 		if res.Error != nil {
 			return res.Error
@@ -355,16 +378,21 @@ func (s *Service) UpdateTopology(ctx context.Context, id uint, baseRevision int,
 	if err != nil {
 		return TopologyPreview{}, err
 	}
-	needTms := in.Doc.TransportMode == db.TransportModeTMS || cur.rev.Definition.TransportMode == db.TransportModeTMS
+	needTms := in.Doc.TransportMode == db.TransportModeTMS || cur.Revision.Definition.TransportMode == db.TransportModeTMS
 	env, err := s.TopologyEnv(ctx, needTms)
 	if err != nil {
 		return TopologyPreview{}, err
 	}
 	p := s.previewTopology(env, in, cur)
+	var refCount int64
+	if err := s.DB.WithContext(ctx).Model(&db.DeliveryRule{}).Where("topology_id = ?", id).Count(&refCount).Error; err != nil {
+		return p, err
+	}
+	p.ReferencedRuleCount = int(refCount)
 	if err := s.checkNameFree(ctx, &p, id); err != nil {
 		return p, err
 	}
-	if baseRevision != cur.row.CurrentRevision {
+	if baseRevision != cur.Topology.CurrentRevision {
 		return p, ErrTopologyRevisionConflict
 	}
 	if dryRun {
@@ -407,7 +435,7 @@ func writeRevisionWithTx(tx *gorm.DB, id uint, baseRevision int, p TopologyPrevi
 
 // previewTopology converts, validates and plans one document; cur is the
 // topology being updated (nil for create).
-func (s *Service) previewTopology(env topology.Env, in TopologyInput, cur *currentTopology) TopologyPreview {
+func (s *Service) previewTopology(env topology.Env, in TopologyInput, cur *CurrentTopology) TopologyPreview {
 	p := TopologyPreview{
 		Name:     in.Doc.Name,
 		Warnings: nonNil(in.DecodeWarnings),
@@ -428,13 +456,13 @@ func (s *Service) previewTopology(env topology.Env, in TopologyInput, cur *curre
 
 	var base *topology.ExecutionPlan
 	if cur != nil {
-		p.TopologyID = cur.row.ID
-		p.Changed = p.hash != cur.rev.DefinitionHash
-		p.Revision = cur.row.CurrentRevision
+		p.TopologyID = cur.Topology.ID
+		p.Changed = p.hash != cur.Revision.DefinitionHash
+		p.Revision = cur.Topology.CurrentRevision
 		if p.Changed {
 			p.Revision++
 		}
-		base = topology.Plan(cur.rev.Definition, env, originOf(cur.row.ID, cur.row.CurrentRevision, cur.rev.Definition)).Plan
+		base = topology.Plan(cur.Revision.Definition, env, originOf(cur.Topology.ID, cur.Topology.CurrentRevision, cur.Revision.Definition)).Plan
 	} else {
 		p.Changed = true
 	}

@@ -18,11 +18,11 @@ import (
 // UpsertCpiTenant creates or updates a CpiTenant.
 //
 // Create semantics (ID == 0):
-//   - Creates a DRAFT placeholder with Name and Group; 409 if the name is taken.
+//   - Creates a DRAFT placeholder with Name only (labels are ignored, P1 Decision 8); 409 if the name is taken.
 //
 // Update semantics (ID > 0):
-//   - Only Group is writable. Name is immutable (400 when a different name is
-//     sent); CF identity, lifecycle and TMS fields are owned by their service modules.
+//   - Name is immutable (400 when a different name is sent); CF identity,
+//     lifecycle, TMS fields and labels are owned by their dedicated service modules.
 func (h *Handler) UpsertCpiTenant(ctx *gin.Context) {
 	var input db.CpiTenant
 	if err := ctx.ShouldBindJSON(&input); err != nil {
@@ -35,7 +35,7 @@ func (h *Handler) UpsertCpiTenant(ctx *gin.Context) {
 
 	if input.ID == 0 {
 		// ── Create path ──────────────────────────────────────────────────────────
-		// Creates a placeholder record with Name and Group only.
+		// Creates a placeholder record with Name only (ignores Labels).
 		// CF identity (CfApiEndpoint, CfOrg, CfSpace) is set later via
 		// PUT /api/v1/cpiTenant/:id/cfIdentity when the operator starts bootstrap.
 		if input.Name == "" {
@@ -45,7 +45,6 @@ func (h *Handler) UpsertCpiTenant(ctx *gin.Context) {
 
 		placeholder := db.CpiTenant{
 			Name:           input.Name,
-			Group:          input.Group,
 			CreatedBy:      user,
 			UpdatedBy:      user,
 			LifecycleState: lifecycle.TenantDraft,
@@ -81,12 +80,10 @@ func (h *Handler) UpsertCpiTenant(ctx *gin.Context) {
 		return
 	}
 
-	// Whitelist update: only allow operator-editable fields.
-	// All other fields (CF identity, lifecycle, TMS extension, prerequisites,
-	// destinations) are managed exclusively by their owning service modules
-	// and are never written here — no guard needed.
+	// Whitelist update: all domain fields (CF identity, lifecycle, TMS extension,
+	// prerequisites, destinations, labels) are managed exclusively by their owning
+	// service modules and are never written here.
 	if err := h.db.Model(&existing).Updates(map[string]any{
-		"group":      input.Group,
 		"updated_by": input.UpdatedBy,
 	}).Error; err != nil {
 		Fail(ctx, 500, err.Error())

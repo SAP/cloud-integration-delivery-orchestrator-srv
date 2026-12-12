@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/env"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tms"
 
 	"go.uber.org/zap"
@@ -216,6 +218,7 @@ func newTestService(cpiGet func(ctx context.Context, tenantID uint) (cpi.Integra
 type testCleanup struct {
 	t                 *testing.T
 	tenantIDs         []uint
+	topoIDs           []uint
 	ruleIDs           []uint
 	drIDs             []uint
 	cleanIncludedPkgs bool // whether to clean VersionCompareIncludedPackage table
@@ -223,7 +226,7 @@ type testCleanup struct {
 
 // newTestCleanup registers a t.Cleanup that deletes all tracked records
 // in the correct order to respect FK constraints:
-// conditions → ops → artifacts → DRs → snapshots → rules → tenants
+// conditions → ops → artifacts → DRs → snapshots → rules → topologies → tenants
 // It uses Unscoped to also remove soft-deleted records.
 func newTestCleanup(t *testing.T) *testCleanup {
 	t.Helper()
@@ -243,14 +246,14 @@ func newTestCleanup(t *testing.T) *testCleanup {
 		if len(tc.ruleIDs) > 0 {
 			testDB.Unscoped().Where("delivery_rule_id IN ?", tc.ruleIDs).Delete(&db.VersionCompareSnapshot{})
 		}
-		// Delete rules (also clears the delivery_rule_included_tenants join table via GORM association)
+		// Delete rules
 		if len(tc.ruleIDs) > 0 {
-			for _, id := range tc.ruleIDs {
-				var rule db.DeliveryRule
-				rule.ID = id
-				testDB.Model(&rule).Association("IncludedTenants").Clear()
-			}
 			testDB.Unscoped().Where("id IN ?", tc.ruleIDs).Delete(&db.DeliveryRule{})
+		}
+		// Delete topologies & revisions
+		if len(tc.topoIDs) > 0 {
+			testDB.Unscoped().Where("topology_id IN ?", tc.topoIDs).Delete(&db.DeliveryTopologyRevision{})
+			testDB.Unscoped().Where("id IN ?", tc.topoIDs).Delete(&db.DeliveryTopology{})
 		}
 		// Delete tenants
 		if len(tc.tenantIDs) > 0 {
@@ -260,9 +263,10 @@ func newTestCleanup(t *testing.T) *testCleanup {
 	return tc
 }
 
-func (tc *testCleanup) trackTenant(id uint) { tc.tenantIDs = append(tc.tenantIDs, id) }
-func (tc *testCleanup) trackRule(id uint)   { tc.ruleIDs = append(tc.ruleIDs, id) }
-func (tc *testCleanup) trackDR(id uint)     { tc.drIDs = append(tc.drIDs, id) }
+func (tc *testCleanup) trackTenant(id uint)   { tc.tenantIDs = append(tc.tenantIDs, id) }
+func (tc *testCleanup) trackTopology(id uint) { tc.topoIDs = append(tc.topoIDs, id) }
+func (tc *testCleanup) trackRule(id uint)     { tc.ruleIDs = append(tc.ruleIDs, id) }
+func (tc *testCleanup) trackDR(id uint)       { tc.drIDs = append(tc.drIDs, id) }
 
 // --- Mock CPI Client ---
 
@@ -407,7 +411,7 @@ func waitFor(t *testing.T, description string, fn func() error) {
 
 // --- Seed Helpers ---
 
-// seedTenant creates a CpiTenant in the test DB, tracks it for cleanup, and returns it.
+// seedTenant creates an onboarded CpiTenant in the test DB, tracks it for cleanup, and returns it.
 func seedTenant(t *testing.T, tc *testCleanup, name string) db.CpiTenant {
 	t.Helper()
 	tenant := db.CpiTenant{
@@ -415,8 +419,9 @@ func seedTenant(t *testing.T, tc *testCleanup, name string) db.CpiTenant {
 		PirApiDestinationName: name, // use tenant name as destination key for mock dispatch
 		// CfApiEndpoint and CfOrg must be unique across active tenants (B1 fix).
 		// Use the tenant name as a stable, distinct placeholder.
-		CfApiEndpoint: "https://api.test/" + name,
-		CfOrg:         "org-" + name,
+		CfApiEndpoint:  "https://api.test/" + name,
+		CfOrg:          "org-" + name,
+		LifecycleState: lifecycle.TenantReady,
 	}
 	if err := testDB.Create(&tenant).Error; err != nil {
 		t.Fatalf("seedTenant(%s) failed: %v", name, err)
@@ -425,15 +430,71 @@ func seedTenant(t *testing.T, tc *testCleanup, name string) db.CpiTenant {
 	return tenant
 }
 
-// seedRule creates a DeliveryRule, tracks it for cleanup, and returns it.
+// seedTopologyForRule creates a DIRECT DeliveryTopology covering source and any
+// non-source tenants in included, tracks it for cleanup, and returns its ID.
+func seedTopologyForRule(t *testing.T, tc *testCleanup, topoName string, source db.CpiTenant, included []db.CpiTenant) uint {
+	t.Helper()
+	// Normalize name to lowercase DNS-1123 subdomain so topology.Validate accepts it.
+	var sb strings.Builder
+	for _, r := range strings.ToLower(topoName) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('-')
+		}
+	}
+	norm := strings.Trim(sb.String(), "-")
+	if norm == "" {
+		norm = "test-topo"
+	}
+	stages := []db.TopologyStage{
+		{Name: "source", Members: db.TopologyMembers{Tenants: []string{source.Name}}},
+	}
+	var targetNames []string
+	for _, tn := range included {
+		if tn.ID != source.ID && tn.Name != "" {
+			targetNames = append(targetNames, tn.Name)
+		}
+	}
+	if len(targetNames) > 0 {
+		stages = append(stages, db.TopologyStage{
+			Name:     "target",
+			Upstream: "source",
+			Members:  db.TopologyMembers{Tenants: targetNames},
+		})
+	}
+	def := db.TopologyDefinition{
+		Name:          norm,
+		TransportMode: db.TransportModeDirect,
+		Stages:        stages,
+	}
+	row := db.DeliveryTopology{Name: norm, CurrentRevision: 1}
+	if err := testDB.Create(&row).Error; err != nil {
+		t.Fatalf("seedTopology(%s) failed: %v", norm, err)
+	}
+	rev := db.DeliveryTopologyRevision{
+		TopologyID:     row.ID,
+		Revision:       1,
+		Definition:     def,
+		DefinitionHash: fmt.Sprintf("test-hash-%d", row.ID),
+	}
+	if err := testDB.Create(&rev).Error; err != nil {
+		t.Fatalf("seedTopology revision(%s) failed: %v", norm, err)
+	}
+	tc.trackTopology(row.ID)
+	return row.ID
+}
+
+// seedRule creates a DeliveryRule bound to a topology covering source and
+// included tenants, tracks both for cleanup, and returns the rule.
 func seedRule(t *testing.T, tc *testCleanup, name string, source db.CpiTenant, included []db.CpiTenant, active bool) db.DeliveryRule {
 	t.Helper()
+	topoID := seedTopologyForRule(t, tc, "topo-"+name, source, included)
 	rule := db.DeliveryRule{
-		Name:            name,
-		SourceTenantID:  source.ID,
-		IncludedTenants: included,
-		Active:          active,
-		VersionPattern:  "*",
+		Name:           name,
+		TopologyID:     &topoID,
+		Active:         active,
+		VersionPattern: "*",
 	}
 	if err := testDB.Create(&rule).Error; err != nil {
 		t.Fatalf("seedRule(%s) failed: %v", name, err)

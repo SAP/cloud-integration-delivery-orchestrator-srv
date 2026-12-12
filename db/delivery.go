@@ -29,6 +29,11 @@ type DeliveryRequest struct {
 	DeliveryRuleID uint
 	DeliveryRule   DeliveryRule `gorm:"foreignKey:DeliveryRuleID"`
 
+	// ExecutionPlan is the topology execution plan (draft before approval,
+	// frozen on approval; RFC 032 D20, P2 Decision 2). Nil only for historical
+	// DRs created before the topology cutover.
+	ExecutionPlan *ExecutionPlan `gorm:"serializer:json" json:"executionPlan,omitempty"`
+
 	Conditions []Condition `gorm:"foreignKey:DeliveryRequestID"`
 
 	// Optional FK to VersionCompareSnapshot — set when DR is auto-created from version compare mismatch.
@@ -115,21 +120,14 @@ type DeliveryRule struct {
 	Name           string `gorm:"uniqueIndex:ux_delivery_rules_name,where:deleted_at IS NULL"`
 	VersionPattern string
 
-	// Associations to CpiTenant
-	IncludedTenants []CpiTenant `gorm:"many2many:included_tenants"` // included CPI tenants
-	ExcludedTenants []CpiTenant `gorm:"many2many:excluded_tenants"` // excluded CPI tenants
+	SkipApprove bool // enable skip approval, directly process delivery
+	RequireJira bool // require jira link when creating delivery request
 
-	TargetNodes  []TransportNode  `gorm:"serializer:json"`
-	TargetRoutes []TransportRoute `gorm:"serializer:json"`
-
-	SourceTenantID uint
-	SourceTenant   CpiTenant `gorm:"foreignKey:SourceTenantID"`
-	SkipApprove    bool      // enable skip approval, directly process delivery
-	RequireJira    bool      // require jira link when creating delivery request
-
-	Active    bool
-	CreatedBy string
-	UpdatedBy string
+	Active     bool
+	TopologyID *uint             `gorm:"index"`
+	Topology   *DeliveryTopology `gorm:"foreignKey:TopologyID"`
+	CreatedBy  string
+	UpdatedBy  string
 }
 
 type UserInfo struct {

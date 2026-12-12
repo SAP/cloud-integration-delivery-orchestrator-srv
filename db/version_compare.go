@@ -25,6 +25,7 @@ type VersionCompareSnapshot struct {
 type SnapshotData struct {
 	SourceTenantID  uint              `json:"sourceTenantID"`
 	ComparedTenants []uint            `json:"comparedTenants"` // tenant IDs
+	TenantStages    map[uint]string   `json:"tenantStages,omitempty"`
 	Packages        []PackageSnapshot `json:"packages"`
 }
 

@@ -33,18 +33,12 @@ func NewDocument(def Definition) Document {
 	return Document{SchemaVersion: SchemaVersion, Kind: KindTopology, TopologyDefinition: def}
 }
 
-// IssueCode identifies a structural error, a warning or a DR-creation rejection.
-type IssueCode string
-
-// Issue is a structural error, a warning or a rejection. Path points into the
-// document (e.g. "stages[2].members.tenants[0]" or "line 7").
-type Issue struct {
-	Code    IssueCode `json:"code"`
-	Path    string    `json:"path,omitempty"`
-	Stage   string    `json:"stage,omitempty"`
-	Tenants []string  `json:"tenants,omitempty"`
-	Message string    `json:"message"`
-}
+// IssueCode and Issue live in db so DeliveryRequest can store ExecutionPlan
+// without an import cycle (P2 Decision 2).
+type (
+	IssueCode = db.IssueCode
+	Issue     = db.Issue
+)
 
 // Structural error codes.
 const (

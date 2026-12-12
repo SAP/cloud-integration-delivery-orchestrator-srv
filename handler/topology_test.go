@@ -35,7 +35,7 @@ func newTopologyRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.AutoMigrate(&db.CpiTenant{}, &db.CentralTmsContext{}, &db.DeliveryTopology{}, &db.DeliveryTopologyRevision{}); err != nil {
+	if err := database.AutoMigrate(&db.CpiTenant{}, &db.CentralTmsContext{}, &db.DeliveryTopology{}, &db.DeliveryTopologyRevision{}, &db.DeliveryRule{}); err != nil {
 		t.Fatal(err)
 	}
 	l, _ := zap.NewDevelopment()

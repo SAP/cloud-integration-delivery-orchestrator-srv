@@ -787,12 +787,12 @@ func TestCollectVersionSnapshot_Success(t *testing.T) {
 
 	svc := newTestService(factory)
 
-	// Load rule with associations for collectVersionSnapshot
-	var fullRule db.DeliveryRule
-	testDB.Preload("SourceTenant").Preload("IncludedTenants").First(&fullRule, rule.ID)
-
-	// Run synchronously (not via goroutine)
-	svc.collectVersionSnapshot(fullRule)
+	// Resolve scope from rule's bound topology and run synchronously
+	scope, err := svc.resolveVersionCompareScope(context.Background(), &rule)
+	if err != nil {
+		t.Fatalf("resolveVersionCompareScope failed: %v", err)
+	}
+	svc.collectVersionSnapshot(rule, scope)
 
 	// Verify DB result
 	var snap db.VersionCompareSnapshot
@@ -876,9 +876,11 @@ func TestCollectVersionSnapshot_CPIClientError(t *testing.T) {
 	}
 	svc := newTestService(factory)
 
-	var fullRule db.DeliveryRule
-	testDB.Preload("SourceTenant").Preload("IncludedTenants").First(&fullRule, rule.ID)
-	svc.collectVersionSnapshot(fullRule)
+	scope, err := svc.resolveVersionCompareScope(context.Background(), &rule)
+	if err != nil {
+		t.Fatalf("resolveVersionCompareScope failed: %v", err)
+	}
+	svc.collectVersionSnapshot(rule, scope)
 
 	var snap db.VersionCompareSnapshot
 	testDB.Where(&db.VersionCompareSnapshot{DeliveryRuleID: rule.ID}).First(&snap)
@@ -907,9 +909,11 @@ func TestCollectVersionSnapshot_GetPackagesError(t *testing.T) {
 	}
 	svc := newTestService(factory)
 
-	var fullRule db.DeliveryRule
-	testDB.Preload("SourceTenant").Preload("IncludedTenants").First(&fullRule, rule.ID)
-	svc.collectVersionSnapshot(fullRule)
+	scope, err := svc.resolveVersionCompareScope(context.Background(), &rule)
+	if err != nil {
+		t.Fatalf("resolveVersionCompareScope failed: %v", err)
+	}
+	svc.collectVersionSnapshot(rule, scope)
 
 	var snap db.VersionCompareSnapshot
 	testDB.Where(&db.VersionCompareSnapshot{DeliveryRuleID: rule.ID}).First(&snap)
@@ -953,9 +957,11 @@ func TestCollectVersionSnapshot_PartialTenantFailure(t *testing.T) {
 	}
 	svc := newTestService(factory)
 
-	var fullRule db.DeliveryRule
-	testDB.Preload("SourceTenant").Preload("IncludedTenants").First(&fullRule, rule.ID)
-	svc.collectVersionSnapshot(fullRule)
+	scope, err := svc.resolveVersionCompareScope(context.Background(), &rule)
+	if err != nil {
+		t.Fatalf("resolveVersionCompareScope failed: %v", err)
+	}
+	svc.collectVersionSnapshot(rule, scope)
 
 	// Should still complete (error tolerance), but target tenant artifacts may be partial
 	var snap db.VersionCompareSnapshot

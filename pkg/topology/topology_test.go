@@ -869,13 +869,13 @@ func TestMemberDeltaByName(t *testing.T) {
 		before, after  []PlanMember
 		added, removed []string
 	}{
-		{"same name with new ID", []PlanMember{{1, "a"}}, []PlanMember{{2, "a"}}, nil, nil},
-		{"different names with same ID", []PlanMember{{1, "a"}}, []PlanMember{{1, "b"}}, []string{"b"}, []string{"a"}},
-		{"swapped IDs", []PlanMember{{1, "a"}, {2, "b"}}, []PlanMember{{2, "a"}, {1, "b"}}, nil, nil},
-		{"order and duplicates", []PlanMember{{1, "a"}, {2, "b"}}, []PlanMember{{3, "b"}, {4, "a"}, {5, "a"}}, nil, nil},
-		{"sorted changes", []PlanMember{{1, "d"}, {2, "b"}}, []PlanMember{{3, "c"}, {4, "b"}, {5, "a"}}, []string{"a", "c"}, []string{"d"}},
-		{"all added", nil, []PlanMember{{1, "b"}, {2, "a"}}, []string{"a", "b"}, nil},
-		{"all removed", []PlanMember{{1, "b"}, {2, "a"}}, nil, nil, []string{"a", "b"}},
+		{"same name with new ID", []PlanMember{{TenantID: 1, Tenant: "a"}}, []PlanMember{{TenantID: 2, Tenant: "a"}}, nil, nil},
+		{"different names with same ID", []PlanMember{{TenantID: 1, Tenant: "a"}}, []PlanMember{{TenantID: 1, Tenant: "b"}}, []string{"b"}, []string{"a"}},
+		{"swapped IDs", []PlanMember{{TenantID: 1, Tenant: "a"}, {TenantID: 2, Tenant: "b"}}, []PlanMember{{TenantID: 2, Tenant: "a"}, {TenantID: 1, Tenant: "b"}}, nil, nil},
+		{"order and duplicates", []PlanMember{{TenantID: 1, Tenant: "a"}, {TenantID: 2, Tenant: "b"}}, []PlanMember{{TenantID: 3, Tenant: "b"}, {TenantID: 4, Tenant: "a"}, {TenantID: 5, Tenant: "a"}}, nil, nil},
+		{"sorted changes", []PlanMember{{TenantID: 1, Tenant: "d"}, {TenantID: 2, Tenant: "b"}}, []PlanMember{{TenantID: 3, Tenant: "c"}, {TenantID: 4, Tenant: "b"}, {TenantID: 5, Tenant: "a"}}, []string{"a", "c"}, []string{"d"}},
+		{"all added", nil, []PlanMember{{TenantID: 1, Tenant: "b"}, {TenantID: 2, Tenant: "a"}}, []string{"a", "b"}, nil},
+		{"all removed", []PlanMember{{TenantID: 1, Tenant: "b"}, {TenantID: 2, Tenant: "a"}}, nil, nil, []string{"a", "b"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			added, removed := memberDelta(c.before, c.after)

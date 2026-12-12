@@ -49,19 +49,22 @@ func setupSyncFixture(t *testing.T) syncFixture {
 		t.Fatalf("save extra tenant: %v", err)
 	}
 
-	rule := seedRule(t, tc, "sync-rule-"+suffix, source, []db.CpiTenant{source, target, extra}, true)
-	rule.TargetNodes = []db.TransportNode{
-		{ID: target.TmsSourceNodeID, Name: target.TmsSourceNodeName},
-	}
-	if err := testDB.Save(&rule).Error; err != nil {
-		t.Fatalf("save delivery rule: %v", err)
-	}
+	rule := seedRule(t, tc, "sync-rule-"+suffix, source, []db.CpiTenant{source, target}, true)
 
 	now := time.Now()
 	dr := seedDeliveryRequest(t, tc, db.DeliveryRequest{
-		Name:            "Sync Test DR " + suffix,
-		SourceTenantID:  source.ID,
-		DeliveryRuleID:  rule.ID,
+		Name:           "Sync Test DR " + suffix,
+		SourceTenantID: source.ID,
+		DeliveryRuleID: rule.ID,
+		ExecutionPlan: &db.ExecutionPlan{
+			PlanVersion:   1,
+			TransportMode: db.TransportModeTMS,
+			Origin:        db.Origin{TopologyID: *rule.TopologyID, TopologyName: "sync-topo", Revision: 1, GeneratedAt: now},
+			Stages: []db.PlanStage{
+				{Name: "source", Role: db.RoleSource, Members: []db.PlanMember{{TenantID: source.ID, Tenant: source.Name}}},
+				{Name: "target", Role: db.RoleStage, Upstream: "source", Members: []db.PlanMember{{TenantID: target.ID, Tenant: target.Name}}},
+			},
+		},
 		AggregateStatus: lifecycle.AggPending,
 		ApprovedBy:      "approver",
 		ApprovedAt:      &now,
@@ -391,6 +394,43 @@ func TestSyncImportState_CreatesTargetOpsAndWarningConditions(t *testing.T) {
 	}
 	if !hasSuccess || !hasWarn {
 		t.Fatalf("unexpected import conditions: %+v", conditions)
+	}
+}
+
+func TestSyncImportState_MissingTmsNodeReportsErrorCondition(t *testing.T) {
+	fx := setupSyncFixture(t)
+	// Simulate TMS extension reset in flight: target tenant loses its TMS node ID.
+	if err := testDB.Model(&db.CpiTenant{}).Where("id = ?", fx.target.ID).
+		Updates(map[string]any{"tms_source_node_id": 0, "tms_extension_state": lifecycle.TmsNotStarted}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	seedOp(t, db.ArtifactTenantOperation{
+		DeliveryRequestID:      fx.dr.ID,
+		TenantID:               fx.source.ID,
+		ArtifactTechID:         "artifact-missing-node",
+		ArtifactVersion:        "1.0.0",
+		ArtifactType:           consts.Artifact_Type_Iflow,
+		TransportRequestNumber: "TR-9001",
+		ImportState:            lifecycle.ImportQueued,
+		DeployState:            lifecycle.DeployNotStarted,
+	})
+
+	svc := newTestService(nil, testServiceOpts{
+		tms: &mockTMSClient{
+			nodeStatuses: map[string]map[uint]tms.TrNodeStatus{"TR-9001": {}},
+		},
+	})
+
+	conditions := svc.syncImportState(context.Background(), fx.dr.ID, "tester")
+	var hasMissingNodeErr bool
+	for _, c := range conditions {
+		if c.State == lifecycle.CondError && strings.Contains(c.Message, "no TMS node bound") {
+			hasMissingNodeErr = true
+		}
+	}
+	if !hasMissingNodeErr {
+		t.Fatalf("expected error condition for target tenant with TmsSourceNodeID==0, got %+v", conditions)
 	}
 }
 

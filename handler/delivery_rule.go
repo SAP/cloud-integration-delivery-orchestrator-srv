@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -31,9 +32,14 @@ func (h *Handler) RuleCheck(c *gin.Context) {
 		Fail(c, 500, err.Error())
 		return
 	}
+	targetTenants, err := h.svc.ExecutionPlanTenants(c.Request.Context(), dr.ExecutionPlan, false)
+	if err != nil {
+		Fail(c, 500, err.Error())
+		return
+	}
 	for i := range req.Ops {
 		op := &req.Ops[i]
-		if err := h.svc.DeliveryRuleCheck(c.Request.Context(), op, &rule); err != nil {
+		if err := h.svc.DeliveryRuleCheck(c.Request.Context(), op, &rule, targetTenants); err != nil {
 			Fail(c, 400, err.Error())
 			return
 		}
@@ -43,72 +49,106 @@ func (h *Handler) RuleCheck(c *gin.Context) {
 
 // Create or update (upsert)
 func (h *Handler) UpsertDeliveryRule(ctx *gin.Context) {
-	var rule db.DeliveryRule
-	if err := ctx.ShouldBindJSON(&rule); err != nil {
+	var input db.DeliveryRule
+	if err := ctx.ShouldBindJSON(&input); err != nil {
 		Fail(ctx, 400, err.Error())
 		return
 	}
-	if rule.Name == "" {
+	if input.Name == "" {
 		Fail(ctx, 400, "rule name cannot be empty")
 		return
 	}
-	if rule.VersionPattern == "" {
+	if input.VersionPattern == "" {
 		Fail(ctx, 400, "VersionPattern cannot be empty")
 		return
 	}
 	// Compile VersionPattern via the service layer (glob syntax check).
-	if err := service.CompileVersionPattern(rule.VersionPattern); err != nil {
+	if err := service.CompileVersionPattern(input.VersionPattern); err != nil {
 		Fail(ctx, 400, err.Error())
+		return
+	}
+	if input.TopologyID == nil || *input.TopologyID == 0 {
+		FailCode(ctx, 400, "TOPOLOGY_REQUIRED", "topology is required")
 		return
 	}
 
 	user := service.UserID(ctx)
-	rule.UpdatedBy = user
-	if rule.ID == 0 {
-		rule.CreatedBy = user
-	}
+	var saved db.DeliveryRule
 
-	// Use explicit association updates for deterministic many2many behavior
+	errNotFound := errors.New("delivery rule not found")
+	errTopologyNotFound := errors.New("topology not found")
+
 	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		// Recompute based on incoming IncludedTenants
-		sourceTenant, targetRoutes, targetNodes, err := h.svc.SourceAndRoute(ctx, rule.IncludedTenants)
-		if err != nil {
-			return fmt.Errorf("failed to determine source tenant and target routes/nodes: %s", err.Error())
+		var topo db.DeliveryTopology
+		if err := tx.First(&topo, *input.TopologyID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errTopologyNotFound
+			}
+			return err
 		}
-		rule.SourceTenantID = sourceTenant.ID
-		rule.TargetNodes, rule.TargetRoutes = targetNodes, targetRoutes
 
-		if err := tx.Save(&rule).Error; err != nil {
-			return err
+		if input.ID == 0 {
+			saved = db.DeliveryRule{
+				Name:           input.Name,
+				VersionPattern: input.VersionPattern,
+				TopologyID:     input.TopologyID,
+				SkipApprove:    input.SkipApprove,
+				RequireJira:    input.RequireJira,
+				Active:         input.Active,
+				CreatedBy:      user,
+				UpdatedBy:      user,
+			}
+			if err := tx.Create(&saved).Error; err != nil {
+				return err
+			}
+		} else {
+			if err := tx.First(&saved, input.ID).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errNotFound
+				}
+				return err
+			}
+			if err := tx.Model(&saved).Updates(map[string]any{
+				"name":            input.Name,
+				"version_pattern": input.VersionPattern,
+				"topology_id":     *input.TopologyID,
+				"skip_approve":    input.SkipApprove,
+				"require_jira":    input.RequireJira,
+				"active":          input.Active,
+				"updated_by":      user,
+			}).Error; err != nil {
+				return err
+			}
+			if err := tx.First(&saved, saved.ID).Error; err != nil {
+				return err
+			}
 		}
-		// Replace associations to reflect the incoming payload exactly
-		if err := tx.Model(&rule).Association("IncludedTenants").Replace(rule.IncludedTenants); err != nil {
-			return err
-		}
-		if err := tx.Model(&rule).Association("ExcludedTenants").Replace(rule.ExcludedTenants); err != nil {
-			return err
-		}
+		saved.Topology = &topo
 		return nil
 	}); err != nil {
-		// Unique constraint violation on Name (Postgres 23505) → 409 conflict.
-		// Guards against duplicate rules created by rapid double-submit.
-		if db.IsUniqueViolation(err) {
-			FailCode(ctx, 409, "RULE_NAME_EXISTS", fmt.Sprintf("delivery rule name %q already exists", rule.Name))
-			return
+		switch {
+		case errors.Is(err, errTopologyNotFound):
+			FailCode(ctx, 400, "TOPOLOGY_NOT_FOUND", fmt.Sprintf("topology %d not found or has been deleted", *input.TopologyID))
+		case errors.Is(err, errNotFound):
+			Fail(ctx, 404, fmt.Sprintf("delivery rule %d not found", input.ID))
+		case db.IsUniqueViolation(err):
+			// Unique constraint violation on Name (Postgres 23505) → 409 conflict.
+			// Guards against duplicate rules created by rapid double-submit.
+			FailCode(ctx, 409, "RULE_NAME_EXISTS", fmt.Sprintf("delivery rule name %q already exists", input.Name))
+		default:
+			Fail(ctx, 500, err.Error())
 		}
-		Fail(ctx, 500, err.Error())
 		return
 	}
 
-	OK(ctx, rule)
+	OK(ctx, saved)
 }
 
 // List all
 func (h *Handler) GetDeliveryRules(ctx *gin.Context) {
 	var rules []db.DeliveryRule
 	if err := h.db.
-		Preload("IncludedTenants").
-		Preload("ExcludedTenants").
+		Preload("Topology").
 		Find(&rules).Error; err != nil {
 		Fail(ctx, 500, err.Error())
 		return
