@@ -12,12 +12,32 @@ import (
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/topology"
 
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 )
+
+var (
+	ErrVersionCompareSnapshotNotFound = errcode.NewNotFound("SNAPSHOT_NOT_FOUND", "version compare snapshot not found")
+	ErrVersionCompareSnapshotStale    = errcode.NewConflict("SNAPSHOT_STALE", "snapshot data has changed since preview (completedAt mismatch)")
+	ErrVersionCompareNoMismatches     = errcode.NewConflict("NO_MISMATCHES", "no design-time mismatches found in snapshot")
+)
+
+// MismatchDRValidationError reports a 400 validation failure in
+// CreateDRFromMismatch along with the partial CreateDRFromMismatchSummary.
+type MismatchDRValidationError struct {
+	Message string
+	Summary CreateDRFromMismatchSummary
+}
+
+func (e *MismatchDRValidationError) Error() string { return e.Message }
+
+func (e *MismatchDRValidationError) APIStatus() errcode.Status {
+	return errcode.Status{Kind: errcode.KindInvalid, Code: errcode.InvalidInput, Details: e.Summary}
+}
 
 // versionCompareCooldown is the minimum interval between triggers for the same rule.
 const versionCompareCooldown = 5 * time.Minute
@@ -44,14 +64,14 @@ type versionCompareScope struct {
 
 // versionCompareScopeFromDef resolves the Version Compare tenant scope for a
 // topology definition (RFC 032 P2 Decision 8): matched tenants from
-// PlanResult.Membership (before readiness/TMS filtering), filtered to onboarded
+// Resolution.Membership (before readiness/TMS filtering), filtered to onboarded
 // tenants only, ordered by stage (source first).
 func versionCompareScopeFromDef(def topology.Definition, env topology.Env, tenantsByID map[uint]db.CpiTenant) (versionCompareScope, error) {
-	res := topology.Plan(def, env, topology.Origin{})
-	if res.Plan == nil {
+	res := topology.Resolve(def, env, topology.Origin{})
+	if res.Resolved == nil {
 		return versionCompareScope{}, fmt.Errorf("topology %q has structural errors", def.Name)
 	}
-	stageTenants := make(map[string][]db.CpiTenant, len(res.Plan.Stages))
+	stageTenants := make(map[string][]db.CpiTenant, len(res.Resolved.Stages))
 	for tid, stages := range res.Membership {
 		t, ok := tenantsByID[tid]
 		if !ok || !t.IsOnboarded() {
@@ -71,7 +91,7 @@ func versionCompareScopeFromDef(def topology.Definition, env topology.Env, tenan
 	scope.tenantStages = make(map[uint]string)
 	seen := make(map[uint]bool)
 
-	for _, st := range res.Plan.Stages {
+	for _, st := range res.Resolved.Stages {
 		if st.Role != db.RoleSource {
 			continue
 		}
@@ -87,7 +107,7 @@ func versionCompareScopeFromDef(def topology.Definition, env topology.Env, tenan
 		return versionCompareScope{}, fmt.Errorf("topology %q source tenant is missing or not onboarded", def.Name)
 	}
 
-	for _, st := range res.Plan.Stages {
+	for _, st := range res.Resolved.Stages {
 		if st.Role == db.RoleSource {
 			continue
 		}
@@ -1009,7 +1029,7 @@ func (s *Service) PreviewDRFromMismatch(ruleID uint) (PreviewDRResponse, error) 
 		Where(&db.VersionCompareSnapshot{DeliveryRuleID: ruleID, Status: consts.SnapshotStatusCompleted}).
 		First(&snapshot).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return PreviewDRResponse{}, fmt.Errorf("no completed version compare snapshot found for rule %d", ruleID)
+			return PreviewDRResponse{}, fmt.Errorf("%w: no completed version compare snapshot found for rule %d", ErrVersionCompareSnapshotNotFound, ruleID)
 		}
 		return PreviewDRResponse{}, fmt.Errorf("failed to query snapshot: %w", err)
 	}
@@ -1105,7 +1125,7 @@ func (s *Service) PreviewDRFromMismatch(ruleID uint) (PreviewDRResponse, error) 
 	}
 
 	if summary.TotalMismatch == 0 {
-		return PreviewDRResponse{}, fmt.Errorf("no design-time mismatches found in snapshot")
+		return PreviewDRResponse{}, ErrVersionCompareNoMismatches
 	}
 
 	return PreviewDRResponse{
@@ -1134,38 +1154,38 @@ func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req Cre
 	if err := s.DB.
 		First(&snapshot, req.SnapshotID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return CreateDRFromMismatchResponse{}, fmt.Errorf("snapshot %d not found or not completed for rule %d", req.SnapshotID, ruleID)
+			return CreateDRFromMismatchResponse{}, fmt.Errorf("%w: snapshot %d not found or not completed for rule %d", ErrVersionCompareSnapshotNotFound, req.SnapshotID, ruleID)
 		}
 		return CreateDRFromMismatchResponse{}, fmt.Errorf("failed to query snapshot: %w", err)
 	}
 	if snapshot.DeliveryRuleID != ruleID || snapshot.Status != consts.SnapshotStatusCompleted {
-		return CreateDRFromMismatchResponse{}, fmt.Errorf("snapshot %d not found or not completed for rule %d", req.SnapshotID, ruleID)
+		return CreateDRFromMismatchResponse{}, fmt.Errorf("%w: snapshot %d not found or not completed for rule %d", ErrVersionCompareSnapshotNotFound, req.SnapshotID, ruleID)
 	}
 	if snapshot.CompletedAt == nil {
 		return CreateDRFromMismatchResponse{}, fmt.Errorf("snapshot %d has no completion timestamp", snapshot.ID)
 	}
 	// Staleness check: compare CompletedAt timestamps
 	if !snapshot.CompletedAt.Equal(req.SnapshotCompletedAt) {
-		return CreateDRFromMismatchResponse{}, fmt.Errorf("snapshot data has changed since preview (completedAt mismatch): preview saw %s, current is %s",
-			req.SnapshotCompletedAt.Format(time.RFC3339), snapshot.CompletedAt.Format(time.RFC3339))
+		return CreateDRFromMismatchResponse{}, fmt.Errorf("%w: preview saw %s, current is %s",
+			ErrVersionCompareSnapshotStale, req.SnapshotCompletedAt.Format(time.RFC3339), snapshot.CompletedAt.Format(time.RFC3339))
 	}
 
 	// 3. Validate artifactKeys non-empty
 	if len(req.ArtifactKeys) == 0 {
-		return CreateDRFromMismatchResponse{}, fmt.Errorf("artifactKeys must not be empty")
+		return CreateDRFromMismatchResponse{}, &MismatchDRValidationError{Message: "artifactKeys must not be empty"}
 	}
 
 	// 4. JIRA validation
 	if rule.RequireJira && req.JiraLink == "" {
-		return CreateDRFromMismatchResponse{}, fmt.Errorf("jira link is required for delivery rule \"%s\"", rule.Name)
+		return CreateDRFromMismatchResponse{}, &MismatchDRValidationError{Message: fmt.Sprintf("jira link is required for delivery rule %q", rule.Name)}
 	}
 
-	// 4b. Plan execution against rule's bound topology (shared with CreateDr, P2 Decision 4)
-	plan, planSourceTenantID, err := s.PlanExecutionForRule(ctx, &rule)
+	// 4b. Resolve rule's bound topology (shared with CreateDr, P2 Decision 4)
+	resolved, resolvedSourceTenantID, err := s.ResolveTopologyForRule(ctx, &rule)
 	if err != nil {
 		return CreateDRFromMismatchResponse{}, err
 	}
-	if planSourceTenantID != snapshot.Data.SourceTenantID {
+	if resolvedSourceTenantID != snapshot.Data.SourceTenantID {
 		return CreateDRFromMismatchResponse{}, ErrSnapshotSourceMismatch
 	}
 
@@ -1223,7 +1243,7 @@ func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req Cre
 
 		// Build the operation struct
 		op := db.ArtifactTenantOperation{
-			TenantID:               planSourceTenantID,
+			TenantID:               resolvedSourceTenantID,
 			ArtifactTechID:         art.ID,
 			ArtifactVersion:        sourceVI.DesignTimeVersion,
 			ArtifactName:           art.Name,
@@ -1240,22 +1260,24 @@ func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req Cre
 
 	// 9. If no valid ops, don't create an empty DR
 	if len(validOps) == 0 {
-		return CreateDRFromMismatchResponse{
-			Summary: CreateDRFromMismatchSummary{
-				Requested: len(req.ArtifactKeys),
-				Created:   0,
-				Errors:    skipErrors,
-			},
-		}, fmt.Errorf("no artifacts passed validation checks")
+		summary := CreateDRFromMismatchSummary{
+			Requested: len(req.ArtifactKeys),
+			Created:   0,
+			Errors:    skipErrors,
+		}
+		return CreateDRFromMismatchResponse{Summary: summary}, &MismatchDRValidationError{
+			Message: "no artifacts passed validation checks",
+			Summary: summary,
+		}
 	}
 
-	// 10. Create DR with ExecutionPlan and VersionCompareSnapshotID
+	// 10. Create DR with ResolvedTopology and VersionCompareSnapshotID
 	dr := db.DeliveryRequest{
 		Name:                     req.Name,
 		JiraLink:                 req.JiraLink,
 		DeliveryRuleID:           rule.ID,
-		SourceTenantID:           planSourceTenantID,
-		ExecutionPlan:            plan,
+		SourceTenantID:           resolvedSourceTenantID,
+		ResolvedTopology:         resolved,
 		AggregateStatus:          lifecycle.AggPending,
 		VersionCompareSnapshotID: &snapshot.ID,
 		CreatedBy:                user,
@@ -1270,10 +1292,12 @@ func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req Cre
 	if err != nil {
 		return CreateDRFromMismatchResponse{}, fmt.Errorf("failed to create artifact tenant operations: %w", err)
 	}
+	// Keep in-memory response consistent with DB content_seq incremented by InsertTenantOps (zero extra SQL).
+	dr.ContentSeq++
 
 	// 12. Build response from in-memory data — avoids a DB reload that would race with the TR generation goroutine
 	var sourceTenant db.CpiTenant
-	_ = s.DB.WithContext(ctx).First(&sourceTenant, planSourceTenantID).Error
+	_ = s.DB.WithContext(ctx).First(&sourceTenant, resolvedSourceTenantID).Error
 	for i := range createdOps {
 		createdOps[i].Tenant = sourceTenant
 	}

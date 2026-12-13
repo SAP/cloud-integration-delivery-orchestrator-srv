@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+var ErrDeliveryRuleNotFound = errcode.NewNotFound("RULE_NOT_FOUND", "delivery rule not found")
 
 func (s *Service) CreateDeliveryRequest(dr *db.DeliveryRequest) error {
 	if err := s.DB.Create(dr).Error; err != nil {
@@ -77,7 +81,7 @@ func (s *Service) GetDeliveryRuleWithAcc(drRuleID uint) (db.DeliveryRule, error)
 		Preload("Topology").
 		First(&rule, drRuleID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return rule, fmt.Errorf("delivery rule %d not found", drRuleID)
+			return rule, fmt.Errorf("%w: %d", ErrDeliveryRuleNotFound, drRuleID)
 		}
 		return rule, fmt.Errorf("failed to get delivery rule %d: %s", drRuleID, err)
 	}
@@ -88,34 +92,54 @@ func (s *Service) DeleteTenantOps(drID uint, opIDs []uint) error {
 	if len(opIDs) == 0 {
 		return nil
 	}
-	errOps := make(map[uint]error)
 	for _, id := range opIDs {
 		if id == 0 {
 			return fmt.Errorf("invalid operation id: 0")
 		}
-		var op db.ArtifactTenantOperation
-		if err := s.DB.First(&op, id).Error; err != nil {
-			errOps[id] = fmt.Errorf("failed to find artifact tenant operation %d. Op may not exists: %s", id, err)
-		}
-		// check state before delete: allow PENDING and TR_FAILED (no TR created yet)
-		if op.RequestState != lifecycle.RequestPending && op.RequestState != lifecycle.RequestTrFailed {
-			errOps[id] = fmt.Errorf("cannot delete artifact tenant operation %d in state %s. Can disable delivery", id, op.RequestState)
-			continue
-		}
-		if err := s.DB.Delete(&db.ArtifactTenantOperation{}, id).Error; err != nil {
-			errOps[id] = fmt.Errorf("failed to delete artifact operation %d: %s", id, err)
-		}
 	}
-	if len(errOps) > 0 {
-		errMsg := "errors occurred during delete artifact tenant operations:\n"
-		for id, e := range errOps {
-			errMsg += fmt.Sprintf("\t operation %d: %s\n", id, e)
+
+	if err := s.DB.Transaction(func(tx *gorm.DB) error {
+		var dr db.DeliveryRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&dr, drID).Error; err != nil {
+			return fmt.Errorf("failed to load delivery request %d: %w", drID, err)
 		}
-		return errors.New(errMsg)
+		if err := checkDrMutable(&dr); err != nil {
+			return err
+		}
+		errOps := make(map[uint]error)
+		for _, id := range opIDs {
+			var op db.ArtifactTenantOperation
+			if err := tx.First(&op, id).Error; err != nil {
+				errOps[id] = fmt.Errorf("failed to find artifact tenant operation %d. Op may not exists: %s", id, err)
+				continue
+			}
+			if op.DeliveryRequestID != drID {
+				errOps[id] = fmt.Errorf("artifact tenant operation %d does not belong to delivery request %d", id, drID)
+				continue
+			}
+			// check state before delete: allow PENDING and TR_FAILED (no TR created yet)
+			if op.RequestState != lifecycle.RequestPending && op.RequestState != lifecycle.RequestTrFailed {
+				errOps[id] = fmt.Errorf("cannot delete artifact tenant operation %d in state %s. Can disable delivery", id, op.RequestState)
+				continue
+			}
+			if err := tx.Delete(&db.ArtifactTenantOperation{}, id).Error; err != nil {
+				errOps[id] = fmt.Errorf("failed to delete artifact operation %d: %s", id, err)
+			}
+		}
+		if len(errOps) > 0 {
+			errMsg := "errors occurred during delete artifact tenant operations:\n"
+			for id, e := range errOps {
+				errMsg += fmt.Sprintf("\t operation %d: %s\n", id, e)
+			}
+			return errors.New(errMsg)
+		}
+		return tx.Model(&db.DeliveryRequest{}).
+			Where("id = ?", drID).
+			Update("content_seq", gorm.Expr("content_seq + 1")).Error
+	}); err != nil {
+		return err
 	}
-	if drID != 0 {
-		s.NotifyDrUpdated(drID)
-	}
+	s.NotifyDrUpdated(drID)
 	return nil
 }
 
@@ -133,16 +157,17 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 		return nil, fmt.Errorf("failed to get delivery rule %d: %s", dr.DeliveryRuleID, err)
 	}
 
-	planTenants, err := s.ExecutionPlanTenants(ctx, dr.ExecutionPlan, true)
+	resolvedTenants, err := s.ResolvedTopologyTenants(ctx, dr.ResolvedTopology, true)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load execution plan tenants for delivery request %d: %s", drID, err)
+		return nil, fmt.Errorf("failed to load resolved topology tenants for delivery request %d: %s", drID, err)
 	}
 
+	// Perform all network validation outside the DB transaction (P2 Decision 6).
 	errOps := make(map[int]error) // keyed by slice index; op.ID is 0 before DB insert
 	for i := range ops {
 		op := &ops[i]
 
-		if err := s.DeliveryRuleCheck(ctx, op, &rule, planTenants); err != nil {
+		if err := s.DeliveryRuleCheck(ctx, op, &rule, resolvedTenants); err != nil {
 			errOps[i] = err
 			continue
 		}
@@ -175,8 +200,26 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 		}
 		return nil, errors.New(errMsg)
 	}
-	if err := s.DB.Create(&ops).Error; err != nil {
-		return nil, fmt.Errorf("failed to insert artifact tenant operations: %s", err)
+
+	if err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var locked db.DeliveryRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, drID).Error; err != nil {
+			return err
+		}
+		if err := checkDrMutable(&locked); err != nil {
+			return err
+		}
+		if err := tx.Create(&ops).Error; err != nil {
+			return fmt.Errorf("failed to insert artifact tenant operations: %w", err)
+		}
+		return tx.Model(&db.DeliveryRequest{}).
+			Where("id = ?", drID).
+			Updates(map[string]any{
+				"content_seq": gorm.Expr("content_seq + 1"),
+				"updated_by":  user,
+			}).Error
+	}); err != nil {
+		return nil, err
 	}
 
 	// Fire-and-forget TR generation for source-tenant ops without a pre-populated TR.
@@ -194,13 +237,13 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 		}()
 	}
 
-	// Git sync all execution plan members (source + targets) for Code Compare readiness
+	// Git sync all resolved topology members (source + targets) for Code Compare readiness
 	for i := range ops {
 		if ops[i].TenantID != sourceTenant.ID {
 			continue // only source ops have the artifact info we need
 		}
 		op := ops[i]
-		for _, t := range planTenants {
+		for _, t := range resolvedTenants {
 			tenant := t
 			go func() {
 				if err := s.TriggerGitSync(context.WithoutCancel(ctx), op.ArtifactTechID, op.PackageID, op.ArtifactType, tenant.ID, &drID); err != nil {
@@ -234,12 +277,18 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 		return nil, fmt.Errorf("failed to query delivery request %d: %s", drID, err)
 	}
 	sourceTenant := dr.SourceTenant
+
+	// Validate and run network checks outside the DB transaction (P2 Decision 6).
 	errOps := make(map[uint]error)
-	var result []db.ArtifactTenantOperation
+	prepared := make([]db.ArtifactTenantOperation, 0, len(updateItems))
 	for _, item := range updateItems {
 		var existingOp db.ArtifactTenantOperation
 		if err := s.DB.First(&existingOp, item.ID).Error; err != nil {
 			errOps[item.ID] = fmt.Errorf("failed to find artifact tenant operation %d: %s", item.ID, err)
+			continue
+		}
+		if existingOp.DeliveryRequestID != drID {
+			errOps[item.ID] = fmt.Errorf("artifact tenant operation %d does not belong to delivery request %d", item.ID, drID)
 			continue
 		}
 		if existingOp.RequestState != lifecycle.RequestPending {
@@ -268,11 +317,7 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 		} else {
 			existingOp.DeployState = lifecycle.DeployNotStarted
 		}
-		if err := s.DB.Save(&existingOp).Error; err != nil {
-			errOps[item.ID] = fmt.Errorf("failed to update artifact tenant operation %d: %s", item.ID, err)
-			continue
-		}
-		result = append(result, existingOp)
+		prepared = append(prepared, existingOp)
 	}
 	if len(errOps) > 0 {
 		errMsg := "errors occurred during update artifact tenant operations:\n"
@@ -281,8 +326,31 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 		}
 		return nil, errors.New(errMsg)
 	}
+
+	if err := s.DB.Transaction(func(tx *gorm.DB) error {
+		var locked db.DeliveryRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, drID).Error; err != nil {
+			return err
+		}
+		if err := checkDrMutable(&locked); err != nil {
+			return err
+		}
+		for i := range prepared {
+			if err := tx.Save(&prepared[i]).Error; err != nil {
+				return fmt.Errorf("failed to update artifact tenant operation %d: %w", prepared[i].ID, err)
+			}
+		}
+		return tx.Model(&db.DeliveryRequest{}).
+			Where("id = ?", drID).
+			Updates(map[string]any{
+				"content_seq": gorm.Expr("content_seq + 1"),
+				"updated_by":  user,
+			}).Error
+	}); err != nil {
+		return nil, err
+	}
 	s.NotifyDrUpdated(drID)
-	return result, nil
+	return prepared, nil
 }
 
 func (s *Service) BatchInsertConditions(conditions []db.Condition) error {

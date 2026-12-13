@@ -71,17 +71,17 @@ func (h *Handler) GetTopology(ctx *gin.Context) {
 	if !ok {
 		return
 	}
-	cur, plan, err := h.svc.GetTopology(ctx.Request.Context(), id)
+	cur, res, err := h.svc.GetTopology(ctx.Request.Context(), id)
 	if err != nil {
 		failTopology(ctx, err, nil)
 		return
 	}
 	OK(ctx, struct {
 		topologyResponse
-		topology.PlanResult
+		topology.Resolution
 	}{
 		topologyResponse: toTopologyResponse(cur),
-		PlanResult:       plan,
+		Resolution:       res,
 	})
 }
 

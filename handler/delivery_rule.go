@@ -32,7 +32,7 @@ func (h *Handler) RuleCheck(c *gin.Context) {
 		Fail(c, 500, err.Error())
 		return
 	}
-	targetTenants, err := h.svc.ExecutionPlanTenants(c.Request.Context(), dr.ExecutionPlan, false)
+	targetTenants, err := h.svc.ResolvedTopologyTenants(c.Request.Context(), dr.ResolvedTopology, false)
 	if err != nil {
 		Fail(c, 500, err.Error())
 		return

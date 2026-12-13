@@ -75,7 +75,7 @@ func hasCode(issues []Issue, code IssueCode) bool {
 	return false
 }
 
-func members(p *ExecutionPlan, stage string) []string {
+func members(p *ResolvedTopology, stage string) []string {
 	for _, s := range p.Stages {
 		if s.Name == stage {
 			return memberNames(s.Members)
@@ -84,7 +84,7 @@ func members(p *ExecutionPlan, stage string) []string {
 	return nil
 }
 
-func exclusion(p *ExecutionPlan, tenant string) *Exclusion {
+func exclusion(p *ResolvedTopology, tenant string) *Exclusion {
 	for i, e := range p.Report.Excluded {
 		if e.Tenant == tenant {
 			return &p.Report.Excluded[i]
@@ -405,12 +405,12 @@ func TestHash(t *testing.T) {
 // ── Plan ─────────────────────────────────────────────────────────────────────
 
 func TestPlanDirectHappyPath(t *testing.T) {
-	r := Plan(chainDef(db.TransportModeDirect), chainEnv(), Origin{TopologyID: 7, TopologyName: "chain", Revision: 3})
+	r := Resolve(chainDef(db.TransportModeDirect), chainEnv(), Origin{TopologyID: 7, TopologyName: "chain", Revision: 3})
 	if len(r.Violations) != 0 || len(r.Rejections) != 0 {
 		t.Fatalf("errors=%v rejections=%v", r.Violations, r.Rejections)
 	}
-	p := r.Plan
-	if p.PlanVersion != PlanVersion || p.Origin != (Origin{TopologyID: 7, TopologyName: "chain", Revision: 3}) {
+	p := r.Resolved
+	if p.Version != ResolvedTopologyVersion || p.Origin != (Origin{TopologyID: 7, TopologyName: "chain", Revision: 3}) {
 		t.Fatalf("unexpected header %+v", p)
 	}
 	if got := strings.Join(members(p, "end"), ","); got != "prod-a,prod-b" {
@@ -431,14 +431,14 @@ func TestPlanSelectorUnionAndExclude(t *testing.T) {
 		Selector: map[string]string{"tier": "prod", "region": "eu"}, // AND → prod-b only
 		Exclude:  []string{"prod-b", "prod-a"},                      // prod-a not a candidate → not recorded
 	}
-	r := Plan(d, chainEnv(), Origin{})
-	if got := strings.Join(members(r.Plan, "end"), ","); got != "test-a" {
+	r := Resolve(d, chainEnv(), Origin{})
+	if got := strings.Join(members(r.Resolved, "end"), ","); got != "test-a" {
 		t.Fatalf("end members = %s", got)
 	}
-	if e := exclusion(r.Plan, "prod-b"); e == nil || e.Cause != CauseSpecExclude {
-		t.Fatalf("prod-b should be SPEC_EXCLUDE: %+v", r.Plan.Report.Excluded)
+	if e := exclusion(r.Resolved, "prod-b"); e == nil || e.Cause != CauseSpecExclude {
+		t.Fatalf("prod-b should be SPEC_EXCLUDE: %+v", r.Resolved.Report.Excluded)
 	}
-	if exclusion(r.Plan, "prod-a") != nil {
+	if exclusion(r.Resolved, "prod-a") != nil {
 		t.Fatal("prod-a was never a candidate and must not be recorded")
 	}
 }
@@ -446,8 +446,8 @@ func TestPlanSelectorUnionAndExclude(t *testing.T) {
 func TestPlanNotFound(t *testing.T) {
 	e := chainEnv()
 	delete(e.Tenants, 2)
-	r := Plan(chainDef(db.TransportModeDirect), e, Origin{})
-	x := exclusion(r.Plan, "mid-t")
+	r := Resolve(chainDef(db.TransportModeDirect), e, Origin{})
+	x := exclusion(r.Resolved, "mid-t")
 	if x == nil || x.Cause != CauseNotFound || x.TenantID != 0 {
 		t.Fatalf("want NOT_FOUND without tenantId, got %+v", x)
 	}
@@ -465,16 +465,16 @@ func TestPlanNotReady(t *testing.T) {
 	t4.Onboarded, t4.LifecycleState = false, "configured"
 	e.Tenants[4] = t4
 
-	direct := Plan(chainDef(db.TransportModeDirect), e, Origin{})
-	if got := strings.Join(members(direct.Plan, "end"), ","); got != "prod-a" {
+	direct := Resolve(chainDef(db.TransportModeDirect), e, Origin{})
+	if got := strings.Join(members(direct.Resolved, "end"), ","); got != "prod-a" {
 		t.Fatalf("DIRECT ignores TMS readiness; end = %s", got)
 	}
-	if x := exclusion(direct.Plan, "prod-b"); x == nil || x.Cause != CauseNotReady || !strings.Contains(x.Detail, "lifecycleState=configured") {
+	if x := exclusion(direct.Resolved, "prod-b"); x == nil || x.Cause != CauseNotReady || !strings.Contains(x.Detail, "lifecycleState=configured") {
 		t.Fatalf("prod-b: %+v", x)
 	}
 
-	tms := Plan(chainDef(db.TransportModeTMS), e, Origin{})
-	x := exclusion(tms.Plan, "prod-a")
+	tms := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
+	x := exclusion(tms.Resolved, "prod-a")
 	if x == nil || x.Cause != CauseNotReady || !strings.Contains(x.Detail, "tmsExtensionState=node_confirmed") || !strings.Contains(x.Detail, "PIR_KEY_CHANGED") {
 		t.Fatalf("prod-a: %+v", x)
 	}
@@ -489,9 +489,9 @@ func TestPlanReachability(t *testing.T) {
 		t3 := e.Tenants[3]
 		t3.TmsNodeID = 0
 		e.Tenants[3] = t3
-		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
-		if x := exclusion(r.Plan, "prod-a"); x == nil || x.Cause != CauseUnreachable {
-			t.Fatalf("%+v", r.Plan.Report.Excluded)
+		r := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
+		if x := exclusion(r.Resolved, "prod-a"); x == nil || x.Cause != CauseUnreachable {
+			t.Fatalf("%+v", r.Resolved.Report.Excluded)
 		}
 	})
 	t.Run("R1 node missing in cTMS", func(t *testing.T) {
@@ -499,8 +499,8 @@ func TestPlanReachability(t *testing.T) {
 		t3 := e.Tenants[3]
 		t3.TmsNodeID = 99
 		e.Tenants[3] = t3
-		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
-		if x := exclusion(r.Plan, "prod-a"); x == nil || !strings.Contains(x.Detail, "does not exist") {
+		r := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
+		if x := exclusion(r.Resolved, "prod-a"); x == nil || !strings.Contains(x.Detail, "does not exist") {
 			t.Fatalf("%+v", x)
 		}
 	})
@@ -508,12 +508,12 @@ func TestPlanReachability(t *testing.T) {
 		e := chainEnv()
 		e.Tms = graph([2]uint{10, 20}, [2]uint{20, 30})
 		e.Tms.Nodes[40] = "N40"
-		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
-		x := exclusion(r.Plan, "prod-b")
+		r := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
+		x := exclusion(r.Resolved, "prod-b")
 		if x == nil || x.Cause != CauseUnreachable || !strings.Contains(x.Detail, "mid-t") {
 			t.Fatalf("%+v", x)
 		}
-		if got := strings.Join(members(r.Plan, "end"), ","); got != "prod-a" {
+		if got := strings.Join(members(r.Resolved, "end"), ","); got != "prod-a" {
 			t.Fatalf("end = %s", got)
 		}
 	})
@@ -522,19 +522,19 @@ func TestPlanReachability(t *testing.T) {
 		t2 := e.Tenants[2]
 		t2.Onboarded = false
 		e.Tenants[2] = t2
-		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		r := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
 		for _, n := range []string{"prod-a", "prod-b"} {
-			if x := exclusion(r.Plan, n); x == nil || x.Cause != CauseUnreachable {
-				t.Fatalf("%s should be unreachable: %+v", n, r.Plan.Report.Excluded)
+			if x := exclusion(r.Resolved, n); x == nil || x.Cause != CauseUnreachable {
+				t.Fatalf("%s should be unreachable: %+v", n, r.Resolved.Report.Excluded)
 			}
 		}
 	})
 	t.Run("R3 cTMS unreadable", func(t *testing.T) {
 		e := chainEnv()
 		e.Tms, e.TmsUnavailable = nil, "CENTRAL_TMS_NOT_LOADED"
-		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
-		if !hasCode(r.Rejections, RejectTmsUnreadable) || len(r.Plan.Report.Warnings) != 0 {
-			t.Fatalf("R3 is a rejection only: rejections=%v warnings=%v", codes(r.Rejections), codes(r.Plan.Report.Warnings))
+		r := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
+		if !hasCode(r.Rejections, RejectTmsUnreadable) || len(r.Resolved.Report.Warnings) != 0 {
+			t.Fatalf("R3 is a rejection only: rejections=%v warnings=%v", codes(r.Rejections), codes(r.Resolved.Report.Warnings))
 		}
 		if !strings.Contains(r.Rejections[0].Message, "CENTRAL_TMS_NOT_LOADED") {
 			t.Fatalf("reason missing: %s", r.Rejections[0].Message)
@@ -543,7 +543,7 @@ func TestPlanReachability(t *testing.T) {
 	t.Run("DIRECT mode ignores routes", func(t *testing.T) {
 		e := chainEnv()
 		e.Tms = nil
-		r := Plan(chainDef(db.TransportModeDirect), e, Origin{})
+		r := Resolve(chainDef(db.TransportModeDirect), e, Origin{})
 		if len(r.Rejections) != 0 {
 			t.Fatalf("%v", codes(r.Rejections))
 		}
@@ -555,23 +555,23 @@ func TestPlanRouteWarnings(t *testing.T) {
 		e := chainEnv()
 		e.Tms.Routes = append(e.Tms.Routes, Route{Source: 30, Target: 77})
 		e.Tms.Nodes[77] = "outside"
-		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
-		if !hasCode(r.Plan.Report.Warnings, WarnW1) {
-			t.Fatalf("%v", codes(r.Plan.Report.Warnings))
+		r := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
+		if !hasCode(r.Resolved.Report.Warnings, WarnW1) {
+			t.Fatalf("%v", codes(r.Resolved.Report.Warnings))
 		}
 	})
 	t.Run("W2 cross-stage route", func(t *testing.T) {
 		e := chainEnv()
 		e.Tms.Routes = append(e.Tms.Routes, Route{Source: 10, Target: 30})
-		r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
+		r := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
 		var w *Issue
-		for i := range r.Plan.Report.Warnings {
-			if r.Plan.Report.Warnings[i].Code == WarnW2 {
-				w = &r.Plan.Report.Warnings[i]
+		for i := range r.Resolved.Report.Warnings {
+			if r.Resolved.Report.Warnings[i].Code == WarnW2 {
+				w = &r.Resolved.Report.Warnings[i]
 			}
 		}
 		if w == nil || w.Stage != "end" || strings.Join(w.Tenants, ",") != "prod-a" {
-			t.Fatalf("%+v", r.Plan.Report.Warnings)
+			t.Fatalf("%+v", r.Resolved.Report.Warnings)
 		}
 	})
 	t.Run("W3 partial route coverage with non-ALL upstream threshold", func(t *testing.T) {
@@ -582,12 +582,12 @@ func TestPlanRouteWarnings(t *testing.T) {
 		}}
 		e := chainEnv()
 		e.Tms = graph([2]uint{10, 20}, [2]uint{10, 50}, [2]uint{20, 30})
-		r := Plan(d, e, Origin{})
-		if !hasCode(r.Plan.Report.Warnings, WarnW3) {
-			t.Fatalf("%v", codes(r.Plan.Report.Warnings))
+		r := Resolve(d, e, Origin{})
+		if !hasCode(r.Resolved.Report.Warnings, WarnW3) {
+			t.Fatalf("%v", codes(r.Resolved.Report.Warnings))
 		}
 		d.Stages[1].Exit = nil // ALL → no W3
-		if hasCode(Plan(d, e, Origin{}).Plan.Report.Warnings, WarnW3) {
+		if hasCode(Resolve(d, e, Origin{}).Resolved.Report.Warnings, WarnW3) {
 			t.Fatal("W3 must not fire when upstream threshold is ALL")
 		}
 	})
@@ -618,12 +618,12 @@ func TestPlanW2OnlyRemainingMembers(t *testing.T) {
 			e := chainEnv()
 			e.Tms.Routes = append(e.Tms.Routes, Route{Source: 10, Target: 30}, Route{Source: 10, Target: 40})
 			c.mutate(&e)
-			r := Plan(chainDef(db.TransportModeTMS), e, Origin{})
-			if exclusion(r.Plan, "prod-a") == nil {
+			r := Resolve(chainDef(db.TransportModeTMS), e, Origin{})
+			if exclusion(r.Resolved, "prod-a") == nil {
 				t.Fatal("test must exclude prod-a")
 			}
 			var warnings []Issue
-			for _, w := range r.Plan.Report.Warnings {
+			for _, w := range r.Resolved.Report.Warnings {
 				if w.Code == WarnW2 {
 					warnings = append(warnings, w)
 				}
@@ -654,7 +654,7 @@ func TestPlanW2SourcesIncludeNotReadyTenants(t *testing.T) {
 		return e
 	}
 	for _, ready := range []bool{true, false} {
-		if w := Plan(d, env(ready), Origin{}).Plan.Report.Warnings; !hasCode(w, WarnW2) {
+		if w := Resolve(d, env(ready), Origin{}).Resolved.Report.Warnings; !hasCode(w, WarnW2) {
 			t.Fatalf("source ready=%v: a cross-stage route from an ancestor tenant must warn W2: %+v", ready, w)
 		}
 	}
@@ -669,9 +669,9 @@ func TestPlanW3RequiresEarlyRelease(t *testing.T) {
 		}}
 		e := chainEnv()
 		e.Tms = graph([2]uint{10, 20}, [2]uint{10, 50}, [2]uint{20, 30})
-		r := Plan(d, e, Origin{})
-		if hasCode(r.Plan.Report.Warnings, WarnW3) != (n == 1) || hasCode(r.Rejections, RejectStageBelowN) != (n == 3) {
-			t.Fatalf("n=%d: warnings=%+v rejections=%+v", n, r.Plan.Report.Warnings, r.Rejections)
+		r := Resolve(d, e, Origin{})
+		if hasCode(r.Resolved.Report.Warnings, WarnW3) != (n == 1) || hasCode(r.Rejections, RejectStageBelowN) != (n == 3) {
+			t.Fatalf("n=%d: warnings=%+v rejections=%+v", n, r.Resolved.Report.Warnings, r.Rejections)
 		}
 	}
 }
@@ -688,8 +688,8 @@ func TestPlanNoWarningsForOtherInternalRoutes(t *testing.T) {
 		Route{Source: 20, Target: 50}, // between sibling stages
 		Route{Source: 30, Target: 20}, // downstream back to upstream
 	)
-	r := Plan(d, e, Origin{})
-	if len(r.Rejections) != 0 || hasCode(r.Plan.Report.Warnings, WarnW1) || hasCode(r.Plan.Report.Warnings, WarnW2) {
+	r := Resolve(d, e, Origin{})
+	if len(r.Rejections) != 0 || hasCode(r.Resolved.Report.Warnings, WarnW1) || hasCode(r.Resolved.Report.Warnings, WarnW2) {
 		t.Fatalf("other internal routes are neither W1 nor W2: %+v", r)
 	}
 }
@@ -712,10 +712,10 @@ func TestPlanSourceUnavailableReasons(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			e := chainEnv()
 			c.mutate(&e)
-			r := Plan(chainDef(c.mode), e, Origin{})
-			x := exclusion(r.Plan, "src-t")
-			if x == nil || x.Cause != c.cause || x.Detail == "" || len(r.Plan.Stages[0].Members) != 0 {
-				t.Fatalf("wrong source exclusion: %+v", r.Plan)
+			r := Resolve(chainDef(c.mode), e, Origin{})
+			x := exclusion(r.Resolved, "src-t")
+			if x == nil || x.Cause != c.cause || x.Detail == "" || len(r.Resolved.Stages[0].Members) != 0 {
+				t.Fatalf("wrong source exclusion: %+v", r.Resolved)
 			}
 			count := 0
 			for _, rejection := range r.Rejections {
@@ -739,14 +739,14 @@ func TestPlanRejectionsAndGateWarnings(t *testing.T) {
 		t1 := e.Tenants[1]
 		t1.Onboarded = false
 		e.Tenants[1] = t1
-		if r := Plan(chainDef(db.TransportModeDirect), e, Origin{}); !hasCode(r.Rejections, RejectSourceUnavailable) {
+		if r := Resolve(chainDef(db.TransportModeDirect), e, Origin{}); !hasCode(r.Rejections, RejectSourceUnavailable) {
 			t.Fatalf("%v", codes(r.Rejections))
 		}
 	})
 	t.Run("below n", func(t *testing.T) {
 		d := chainDef(db.TransportModeDirect)
 		d.Stages[1].Exit = &db.StageExit{Threshold: db.ThresholdAtLeastN, N: 2}
-		r := Plan(d, chainEnv(), Origin{})
+		r := Resolve(d, chainEnv(), Origin{})
 		if !hasCode(r.Rejections, RejectStageBelowN) || r.Rejections[0].Stage != "mid" {
 			t.Fatalf("rejections=%+v", r.Rejections)
 		}
@@ -754,16 +754,16 @@ func TestPlanRejectionsAndGateWarnings(t *testing.T) {
 	t.Run("terminal stage: n has no effect, only a warning", func(t *testing.T) {
 		d := chainDef(db.TransportModeDirect)
 		d.Stages[2].Exit = &db.StageExit{Threshold: db.ThresholdAtLeastN, N: 3}
-		r := Plan(d, chainEnv(), Origin{})
-		if hasCode(r.Rejections, RejectStageBelowN) || !hasCode(r.Plan.Report.Warnings, WarnExitOnTerminal) {
-			t.Fatalf("rejections=%v warnings=%v", codes(r.Rejections), codes(r.Plan.Report.Warnings))
+		r := Resolve(d, chainEnv(), Origin{})
+		if hasCode(r.Rejections, RejectStageBelowN) || !hasCode(r.Resolved.Report.Warnings, WarnExitOnTerminal) {
+			t.Fatalf("rejections=%v warnings=%v", codes(r.Rejections), codes(r.Resolved.Report.Warnings))
 		}
 	})
 	t.Run("satisfied thresholds are not rejected", func(t *testing.T) {
 		for _, exit := range []*db.StageExit{{Threshold: db.ThresholdAny}, {Threshold: db.ThresholdAtLeastN, N: 1}} {
 			d := chainDef(db.TransportModeDirect)
 			d.Stages[1].Exit = exit
-			if r := Plan(d, chainEnv(), Origin{}); len(r.Rejections) != 0 {
+			if r := Resolve(d, chainEnv(), Origin{}); len(r.Rejections) != 0 {
 				t.Fatalf("%v: %v", exit.Threshold, codes(r.Rejections))
 			}
 		}
@@ -771,9 +771,9 @@ func TestPlanRejectionsAndGateWarnings(t *testing.T) {
 	t.Run("selector matches nothing", func(t *testing.T) {
 		d := chainDef(db.TransportModeDirect)
 		d.Stages[2].Members.Selector = map[string]string{"tier": "nope"}
-		r := Plan(d, chainEnv(), Origin{})
-		if !hasCode(r.Plan.Report.Warnings, WarnSelectorNoMatch) || !hasCode(r.Rejections, RejectStageEmpty) {
-			t.Fatalf("warnings=%v rejections=%v", codes(r.Plan.Report.Warnings), codes(r.Rejections))
+		r := Resolve(d, chainEnv(), Origin{})
+		if !hasCode(r.Resolved.Report.Warnings, WarnSelectorNoMatch) || !hasCode(r.Rejections, RejectStageEmpty) {
+			t.Fatalf("warnings=%v rejections=%v", codes(r.Resolved.Report.Warnings), codes(r.Rejections))
 		}
 	})
 }
@@ -781,9 +781,9 @@ func TestPlanRejectionsAndGateWarnings(t *testing.T) {
 func TestPlanI4(t *testing.T) {
 	d := chainDef(db.TransportModeDirect)
 	d.Stages[1].Members = mem{Tenants: []string{"mid-t", "prod-a"}}
-	r := Plan(d, chainEnv(), Origin{})
-	if !hasCode(r.Violations, ErrTenantInManyStages) || r.Plan == nil {
-		t.Fatalf("violations=%v plan=%v", codes(r.Violations), r.Plan != nil)
+	r := Resolve(d, chainEnv(), Origin{})
+	if !hasCode(r.Violations, ErrTenantInManyStages) || r.Resolved == nil {
+		t.Fatalf("violations=%v plan=%v", codes(r.Violations), r.Resolved != nil)
 	}
 	if len(r.Membership[3]) != 2 {
 		t.Fatalf("membership %+v", r.Membership)
@@ -800,7 +800,7 @@ func TestPlanI4IsIndependentOfReadiness(t *testing.T) {
 				tenant := e.Tenants[3]
 				tenant.Onboarded, tenant.TmsReady = ready, ready
 				e.Tenants[3] = tenant
-				r := Plan(d, e, Origin{})
+				r := Resolve(d, e, Origin{})
 				if !hasCode(r.Violations, ErrTenantInManyStages) || !slices.Equal(r.Membership[3], []string{"mid", "end"}) {
 					t.Fatalf("I4 must already include unready tenants: ready=%v violations=%+v membership=%v", ready, r.Violations, r.Membership[3])
 				}
@@ -809,7 +809,7 @@ func TestPlanI4IsIndependentOfReadiness(t *testing.T) {
 	}
 }
 
-func TestPlanInvalidDefinitionHasNoPlan(t *testing.T) {
+func TestPlanInvalidDefinitionHasNoResolve(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(d *Definition)
@@ -823,9 +823,9 @@ func TestPlanInvalidDefinitionHasNoPlan(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			d := chainDef(db.TransportModeDirect)
 			c.mutate(&d)
-			r := Plan(d, chainEnv(), Origin{})
-			if r.Plan != nil || !hasCode(r.Violations, c.want) {
-				t.Fatalf("plan=%v errors=%v", r.Plan, codes(r.Violations))
+			r := Resolve(d, chainEnv(), Origin{})
+			if r.Resolved != nil || !hasCode(r.Violations, c.want) {
+				t.Fatalf("plan=%v errors=%v", r.Resolved, codes(r.Violations))
 			}
 		})
 	}
@@ -835,11 +835,11 @@ func TestPlanInvalidDefinitionHasNoPlan(t *testing.T) {
 
 func TestDiff(t *testing.T) {
 	e := chainEnv()
-	a := Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan
+	a := Resolve(chainDef(db.TransportModeDirect), e, Origin{}).Resolved
 
 	d := chainDef(db.TransportModeDirect)
 	d.Description = "only description"
-	if ch := Diff(a, Plan(d, e, Origin{Revision: 9}).Plan); len(ch) != 0 {
+	if ch := Diff(a, Resolve(d, e, Origin{Revision: 9}).Resolved); len(ch) != 0 {
 		t.Fatalf("description/revision must not produce changes: %+v", ch)
 	}
 
@@ -847,7 +847,7 @@ func TestDiff(t *testing.T) {
 	d.Stages[2].Members.Selector = map[string]string{"tier": "test"} // prod-a, prod-b → test-a
 	d.Stages[1].Entry = &db.StageEntry{RequireApproval: true}
 	d.Stages = append(d.Stages, Stage{Name: "extra", Upstream: "mid", Members: mem{Tenants: []string{"prod-a"}}})
-	ch := Diff(a, Plan(d, e, Origin{}).Plan)
+	ch := Diff(a, Resolve(d, e, Origin{}).Resolved)
 	got := map[string]bool{}
 	for _, c := range ch {
 		got[string(c.Kind)+":"+c.Stage] = true
@@ -866,16 +866,16 @@ func TestDiff(t *testing.T) {
 func TestMemberDeltaByName(t *testing.T) {
 	for _, c := range []struct {
 		name           string
-		before, after  []PlanMember
+		before, after  []ResolvedMember
 		added, removed []string
 	}{
-		{"same name with new ID", []PlanMember{{TenantID: 1, Tenant: "a"}}, []PlanMember{{TenantID: 2, Tenant: "a"}}, nil, nil},
-		{"different names with same ID", []PlanMember{{TenantID: 1, Tenant: "a"}}, []PlanMember{{TenantID: 1, Tenant: "b"}}, []string{"b"}, []string{"a"}},
-		{"swapped IDs", []PlanMember{{TenantID: 1, Tenant: "a"}, {TenantID: 2, Tenant: "b"}}, []PlanMember{{TenantID: 2, Tenant: "a"}, {TenantID: 1, Tenant: "b"}}, nil, nil},
-		{"order and duplicates", []PlanMember{{TenantID: 1, Tenant: "a"}, {TenantID: 2, Tenant: "b"}}, []PlanMember{{TenantID: 3, Tenant: "b"}, {TenantID: 4, Tenant: "a"}, {TenantID: 5, Tenant: "a"}}, nil, nil},
-		{"sorted changes", []PlanMember{{TenantID: 1, Tenant: "d"}, {TenantID: 2, Tenant: "b"}}, []PlanMember{{TenantID: 3, Tenant: "c"}, {TenantID: 4, Tenant: "b"}, {TenantID: 5, Tenant: "a"}}, []string{"a", "c"}, []string{"d"}},
-		{"all added", nil, []PlanMember{{TenantID: 1, Tenant: "b"}, {TenantID: 2, Tenant: "a"}}, []string{"a", "b"}, nil},
-		{"all removed", []PlanMember{{TenantID: 1, Tenant: "b"}, {TenantID: 2, Tenant: "a"}}, nil, nil, []string{"a", "b"}},
+		{"same name with new ID", []ResolvedMember{{TenantID: 1, Tenant: "a"}}, []ResolvedMember{{TenantID: 2, Tenant: "a"}}, nil, nil},
+		{"different names with same ID", []ResolvedMember{{TenantID: 1, Tenant: "a"}}, []ResolvedMember{{TenantID: 1, Tenant: "b"}}, []string{"b"}, []string{"a"}},
+		{"swapped IDs", []ResolvedMember{{TenantID: 1, Tenant: "a"}, {TenantID: 2, Tenant: "b"}}, []ResolvedMember{{TenantID: 2, Tenant: "a"}, {TenantID: 1, Tenant: "b"}}, nil, nil},
+		{"order and duplicates", []ResolvedMember{{TenantID: 1, Tenant: "a"}, {TenantID: 2, Tenant: "b"}}, []ResolvedMember{{TenantID: 3, Tenant: "b"}, {TenantID: 4, Tenant: "a"}, {TenantID: 5, Tenant: "a"}}, nil, nil},
+		{"sorted changes", []ResolvedMember{{TenantID: 1, Tenant: "d"}, {TenantID: 2, Tenant: "b"}}, []ResolvedMember{{TenantID: 3, Tenant: "c"}, {TenantID: 4, Tenant: "b"}, {TenantID: 5, Tenant: "a"}}, []string{"a", "c"}, []string{"d"}},
+		{"all added", nil, []ResolvedMember{{TenantID: 1, Tenant: "b"}, {TenantID: 2, Tenant: "a"}}, []string{"a", "b"}, nil},
+		{"all removed", []ResolvedMember{{TenantID: 1, Tenant: "b"}, {TenantID: 2, Tenant: "a"}}, nil, nil, []string{"a", "b"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			added, removed := memberDelta(c.before, c.after)
@@ -889,12 +889,12 @@ func TestMemberDeltaByName(t *testing.T) {
 func TestDiffRecreatedTenantKeepsName(t *testing.T) {
 	for _, id := range []uint{1, 3} { // source and ordinary member
 		e := chainEnv()
-		base := Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan
+		base := Resolve(chainDef(db.TransportModeDirect), e, Origin{}).Resolved
 		recreated := e.Tenants[id]
 		delete(e.Tenants, id)
 		recreated.ID += 100
 		e.Tenants[recreated.ID] = recreated
-		if changes := Diff(base, Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan); len(changes) != 0 {
+		if changes := Diff(base, Resolve(chainDef(db.TransportModeDirect), e, Origin{}).Resolved); len(changes) != 0 {
 			t.Fatalf("recreated %q with same name must not produce a semantic diff: %+v", recreated.Name, changes)
 		}
 	}
@@ -902,17 +902,17 @@ func TestDiffRecreatedTenantKeepsName(t *testing.T) {
 
 func TestDiffRenamedSourceStageKeepsTenant(t *testing.T) {
 	e := chainEnv()
-	base := Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan
+	base := Resolve(chainDef(db.TransportModeDirect), e, Origin{}).Resolved
 	d := chainDef(db.TransportModeDirect)
 	d.Stages[0].Name = "origin"
 	d.Stages[1].Upstream = "origin"
-	changes := Diff(base, Plan(d, e, Origin{}).Plan)
+	changes := Diff(base, Resolve(d, e, Origin{}).Resolved)
 	if len(changes) != 3 || changeKeys(changes)[string(ChangeSourceTenant)+":origin"] {
 		t.Fatalf("stage rename must not invent a source tenant change: %+v", changes)
 	}
 }
 
-func changeKeys(ch []PlanChange) map[string]bool {
+func changeKeys(ch []TopologyChange) map[string]bool {
 	out := map[string]bool{}
 	for _, c := range ch {
 		out[string(c.Kind)+":"+c.Stage] = true
@@ -922,10 +922,10 @@ func changeKeys(ch []PlanChange) map[string]bool {
 
 func TestDiffKinds(t *testing.T) {
 	e := chainEnv()
-	base := Plan(chainDef(db.TransportModeDirect), e, Origin{}).Plan
+	base := Resolve(chainDef(db.TransportModeDirect), e, Origin{}).Resolved
 
 	t.Run("transport mode", func(t *testing.T) {
-		ch := Diff(base, Plan(chainDef(db.TransportModeTMS), e, Origin{}).Plan)
+		ch := Diff(base, Resolve(chainDef(db.TransportModeTMS), e, Origin{}).Resolved)
 		if !changeKeys(ch)[string(ChangeTransportMode)+":"] {
 			t.Fatalf("%+v", ch)
 		}
@@ -933,7 +933,7 @@ func TestDiffKinds(t *testing.T) {
 	t.Run("source tenant, same stage name", func(t *testing.T) {
 		d := chainDef(db.TransportModeDirect)
 		d.Stages[0].Members.Tenants = []string{"test-a"}
-		ch := Diff(base, Plan(d, e, Origin{}).Plan)
+		ch := Diff(base, Resolve(d, e, Origin{}).Resolved)
 		if len(ch) != 1 || ch[0].Kind != ChangeSourceTenant || ch[0].From != "src-t" || ch[0].To != "test-a" {
 			t.Fatalf("want exactly one source change, got %+v", ch)
 		}
@@ -942,7 +942,7 @@ func TestDiffKinds(t *testing.T) {
 		d := chainDef(db.TransportModeDirect)
 		d.Stages[0] = Stage{Name: "origin", Members: mem{Tenants: []string{"test-a"}}}
 		d.Stages[1].Upstream = "origin"
-		got := changeKeys(Diff(base, Plan(d, e, Origin{}).Plan))
+		got := changeKeys(Diff(base, Resolve(d, e, Origin{}).Resolved))
 		for _, want := range []string{string(ChangeSourceTenant) + ":origin", string(ChangeStageRemoved) + ":src",
 			string(ChangeStageAdded) + ":origin", string(ChangeUpstream) + ":mid"} {
 			if !got[want] {
@@ -955,7 +955,7 @@ func TestDiffKinds(t *testing.T) {
 		src := unready.Tenants[1]
 		src.Onboarded = false
 		unready.Tenants[1] = src
-		ch := Diff(base, Plan(chainDef(db.TransportModeDirect), unready, Origin{}).Plan)
+		ch := Diff(base, Resolve(chainDef(db.TransportModeDirect), unready, Origin{}).Resolved)
 		if len(ch) != 1 || ch[0].Kind != ChangeMembersLeft || ch[0].Stage != "src" {
 			t.Fatalf("the source member leaving must be reported: %+v", ch)
 		}
@@ -964,13 +964,13 @@ func TestDiffKinds(t *testing.T) {
 		d := chainDef(db.TransportModeDirect)
 		d.Stages[2].Upstream = "src"
 		d.Stages[1].Exit = &db.StageExit{Threshold: db.ThresholdAny}
-		got := changeKeys(Diff(base, Plan(d, e, Origin{}).Plan))
+		got := changeKeys(Diff(base, Resolve(d, e, Origin{}).Resolved))
 		if !got[string(ChangeUpstream)+":end"] || !got[string(ChangeExit)+":mid"] {
 			t.Fatalf("%v", got)
 		}
 		d = chainDef(db.TransportModeDirect)
 		d.Stages = d.Stages[:2]
-		if got := changeKeys(Diff(base, Plan(d, e, Origin{}).Plan)); !got[string(ChangeStageRemoved)+":end"] {
+		if got := changeKeys(Diff(base, Resolve(d, e, Origin{}).Resolved)); !got[string(ChangeStageRemoved)+":end"] {
 			t.Fatalf("%v", got)
 		}
 	})
@@ -983,9 +983,9 @@ func TestPlanFanOutOrder(t *testing.T) {
 		{Name: "a", Upstream: "src", Members: mem{Tenants: []string{"mid-t"}}},
 		{Name: "b", Upstream: "src", Members: mem{Tenants: []string{"prod-a"}}},
 	}}
-	r := Plan(d, chainEnv(), Origin{})
+	r := Resolve(d, chainEnv(), Origin{})
 	var names []string
-	for _, s := range r.Plan.Stages {
+	for _, s := range r.Resolved.Stages {
 		names = append(names, s.Name)
 	}
 	if got := strings.Join(names, ","); got != "src,a,b,c" {
@@ -994,10 +994,85 @@ func TestPlanFanOutOrder(t *testing.T) {
 }
 
 func TestPlanNoRouteWarningsForDirectUpstreamRoutes(t *testing.T) {
-	r := Plan(chainDef(db.TransportModeTMS), chainEnv(), Origin{})
-	if hasCode(r.Plan.Report.Warnings, WarnW1) || hasCode(r.Plan.Report.Warnings, WarnW2) {
-		t.Fatalf("%v", codes(r.Plan.Report.Warnings))
+	r := Resolve(chainDef(db.TransportModeTMS), chainEnv(), Origin{})
+	if hasCode(r.Resolved.Report.Warnings, WarnW1) || hasCode(r.Resolved.Report.Warnings, WarnW2) {
+		t.Fatalf("%v", codes(r.Resolved.Report.Warnings))
 	}
+}
+
+func TestVerify(t *testing.T) {
+	plan := Resolve(chainDef(db.TransportModeTMS), chainEnv(), Origin{TopologyID: 1, TopologyName: "chain", Revision: 1}).Resolved
+	if plan == nil {
+		t.Fatal("expected valid plan")
+	}
+
+	t.Run("valid environment passes without re-resolving labels", func(t *testing.T) {
+		env := chainEnv()
+		// Even if labels change so selector wouldn't match anymore, Verify
+		// only verifies stored members without re-resolving selectors (03 §8.7).
+		prod := env.Tenants[3]
+		prod.Labels = nil
+		env.Tenants[3] = prod
+		if issues := Verify(plan, env); len(issues) != 0 {
+			t.Fatalf("expected no issues, got %+v", issues)
+		}
+	})
+
+	t.Run("R3 cTMS unreadable", func(t *testing.T) {
+		env := chainEnv()
+		env.Tms = nil
+		env.TmsUnavailable = "TMS_READ_FAILED"
+		issues := Verify(plan, env)
+		if !hasCode(issues, RejectTmsUnreadable) {
+			t.Fatalf("expected TMS_UNREADABLE, got %+v", issues)
+		}
+	})
+
+	t.Run("member not ready", func(t *testing.T) {
+		env := chainEnv()
+		tn := env.Tenants[3]
+		tn.TmsReady = false
+		tn.TmsExtensionState = "not_started"
+		env.Tenants[3] = tn
+		issues := Verify(plan, env)
+		if !hasCode(issues, IssueCode(CauseNotReady)) {
+			t.Fatalf("expected NOT_READY, got %+v", issues)
+		}
+	})
+
+	t.Run("R1 node missing in cTMS", func(t *testing.T) {
+		env := chainEnv()
+		delete(env.Tms.Nodes, env.Tenants[3].TmsNodeID)
+		issues := Verify(plan, env)
+		if !hasCode(issues, IssueCode(CauseUnreachable)) {
+			t.Fatalf("expected UNREACHABLE for R1, got %+v", issues)
+		}
+	})
+
+	t.Run("R2 route missing from upstream stage", func(t *testing.T) {
+		env := chainEnv()
+		// Remove route mid -> prod-a.
+		var kept []Route
+		for _, r := range env.Tms.Routes {
+			if r.Target != env.Tenants[3].TmsNodeID {
+				kept = append(kept, r)
+			}
+		}
+		env.Tms.Routes = kept
+		issues := Verify(plan, env)
+		if !hasCode(issues, IssueCode(CauseUnreachable)) {
+			t.Fatalf("expected UNREACHABLE for R2, got %+v", issues)
+		}
+	})
+
+	t.Run("member deleted", func(t *testing.T) {
+		env := chainEnv()
+		delete(env.Tenants, 3)
+		issues := Verify(plan, env)
+		if !hasCode(issues, IssueCode(CauseNotFound)) {
+			t.Fatalf("expected NOT_FOUND, got %+v", issues)
+		}
+	})
 }
 
 func TestHashSensitiveToMembersAndN(t *testing.T) {
@@ -1038,8 +1113,8 @@ func TestPlanPrefixedSelectorKeys(t *testing.T) {
 	tenant := e.Tenants[3]
 	tenant.Labels = map[string]string{prefixed: "prod"}
 	e.Tenants[3] = tenant
-	result := Plan(d, e, Origin{})
-	if result.Plan == nil || len(result.Violations) != 0 || !slices.Equal(members(result.Plan, "end"), []string{"prod-a"}) {
+	result := Resolve(d, e, Origin{})
+	if result.Resolved == nil || len(result.Violations) != 0 || !slices.Equal(members(result.Resolved, "end"), []string{"prod-a"}) {
 		t.Fatalf("only the tenant with the full prefixed key must match: %+v", result)
 	}
 	d.Stages[2].Members.Selector = map[string]string{"Delivery.example.com/tier": "prod"}

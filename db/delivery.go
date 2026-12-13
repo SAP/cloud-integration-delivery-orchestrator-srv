@@ -29,10 +29,15 @@ type DeliveryRequest struct {
 	DeliveryRuleID uint
 	DeliveryRule   DeliveryRule `gorm:"foreignKey:DeliveryRuleID"`
 
-	// ExecutionPlan is the topology execution plan (draft before approval,
-	// frozen on approval; RFC 032 D20, P2 Decision 2). Nil only for historical
-	// DRs created before the topology cutover.
-	ExecutionPlan *ExecutionPlan `gorm:"serializer:json" json:"executionPlan,omitempty"`
+	// ResolvedTopology is the concrete topology resolved against the
+	// environment (draft before approval, frozen on approval; RFC 032 D20,
+	// P2 Decision 2). Nil only for historical DRs created before cutover.
+	ResolvedTopology *ResolvedTopology `gorm:"serializer:json" json:"resolvedTopology,omitempty"`
+
+	// ContentSeq tracks the version of user-decided DR content (artifact edits
+	// and topology refreshes; RFC 032 D29, P2 Decision 6). Approval must carry
+	// the sequence number the approver reviewed.
+	ContentSeq int `gorm:"not null;default:0" json:"contentSeq"`
 
 	Conditions []Condition `gorm:"foreignKey:DeliveryRequestID"`
 

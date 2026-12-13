@@ -143,6 +143,14 @@ func TestGenerateTransportRequest_AllSucceed(t *testing.T) {
 	if updated.TransportRequestNumber != "TR-0001" {
 		t.Errorf("DB TransportRequestNumber=%q, want TR-0001", updated.TransportRequestNumber)
 	}
+	// System-derived TR write-back and CAS cache fields must NOT increment content_seq (P2 Decision 6).
+	var drAfter db.DeliveryRequest
+	if err := testDB.First(&drAfter, s.dr.ID).Error; err != nil {
+		t.Fatalf("reload dr: %v", err)
+	}
+	if drAfter.ContentSeq != s.dr.ContentSeq {
+		t.Errorf("ContentSeq changed on auto TR write-back: got %d, want %d", drAfter.ContentSeq, s.dr.ContentSeq)
+	}
 }
 
 func TestGenerateTransportRequest_AllSucceed_MultipleOps(t *testing.T) {

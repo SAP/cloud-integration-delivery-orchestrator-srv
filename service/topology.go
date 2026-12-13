@@ -50,9 +50,9 @@ type TopologyPreview struct {
 	Revision            int              `json:"revision,omitempty"`
 	Changed             bool             `json:"changed"`             // definition differs from the current revision
 	ReferencedRuleCount int              `json:"referencedRuleCount"` // active rules referencing this topology (05 §3)
-	Warnings            []topology.Issue `json:"warnings"`            // decode warnings; plan warnings are in plan.report
-	topology.PlanResult
-	Changes []topology.PlanChange `json:"changes"`
+	Warnings            []topology.Issue `json:"warnings"` // decode warnings; resolution warnings are in resolvedTopology.report
+	topology.Resolution
+	Changes []topology.TopologyChange `json:"changes"`
 
 	def  topology.Definition
 	hash string
@@ -232,25 +232,25 @@ func (s *Service) currentTopologies(ctx context.Context) ([]CurrentTopology, err
 	return out, nil
 }
 
-// GetTopology returns the topology's current state and a live plan for its
-// current revision.
-func (s *Service) GetTopology(ctx context.Context, id uint) (CurrentTopology, topology.PlanResult, error) {
+// GetTopology returns the topology's current state and a live resolution for
+// its current revision.
+func (s *Service) GetTopology(ctx context.Context, id uint) (CurrentTopology, topology.Resolution, error) {
 	cur, err := s.loadTopology(ctx, id)
 	if err != nil {
-		return CurrentTopology{}, topology.PlanResult{}, err
+		return CurrentTopology{}, topology.Resolution{}, err
 	}
 	refs, err := s.rulesByTopology(ctx, []uint{id})
 	if err != nil {
-		return CurrentTopology{}, topology.PlanResult{}, err
+		return CurrentTopology{}, topology.Resolution{}, err
 	}
 	def := cur.Revision.Definition
 	env, err := s.TopologyEnv(ctx, def.TransportMode == db.TransportModeTMS)
 	if err != nil {
-		return CurrentTopology{}, topology.PlanResult{}, err
+		return CurrentTopology{}, topology.Resolution{}, err
 	}
-	plan := topology.Plan(def, env, originOf(cur.Topology.ID, cur.Topology.CurrentRevision, def))
+	res := topology.Resolve(def, env, originOf(cur.Topology.ID, cur.Topology.CurrentRevision, def))
 	cur.ReferencedByRules = nonNil(refs[id])
-	return *cur, plan, nil
+	return *cur, res, nil
 }
 
 func (s *Service) ListTopologyRevisions(ctx context.Context, id uint) ([]db.DeliveryTopologyRevision, error) {
@@ -361,8 +361,8 @@ func (s *Service) CreateTopology(ctx context.Context, in TopologyInput, user str
 			return err
 		}
 		p.TopologyID = row.ID
-		if p.Plan != nil {
-			p.Plan.Origin.TopologyID = row.ID
+		if p.Resolved != nil {
+			p.Resolved.Origin.TopologyID = row.ID
 		}
 		return nil
 	})
@@ -439,10 +439,10 @@ func (s *Service) previewTopology(env topology.Env, in TopologyInput, cur *Curre
 	p := TopologyPreview{
 		Name:     in.Doc.Name,
 		Warnings: nonNil(in.DecodeWarnings),
-		Changes:  []topology.PlanChange{},
+		Changes:  []topology.TopologyChange{},
 	}
 	if len(in.DecodeErrors) > 0 {
-		p.PlanResult = topology.PlanResult{Violations: in.DecodeErrors, Rejections: []topology.Issue{}}
+		p.Resolution = topology.Resolution{Violations: in.DecodeErrors, Rejections: []topology.Issue{}}
 		return p
 	}
 
@@ -454,7 +454,7 @@ func (s *Service) previewTopology(env topology.Env, in TopologyInput, cur *Curre
 	p.def, p.hash = def, topology.Hash(def)
 	p.Revision = 1
 
-	var base *topology.ExecutionPlan
+	var base *topology.ResolvedTopology
 	if cur != nil {
 		p.TopologyID = cur.Topology.ID
 		p.Changed = p.hash != cur.Revision.DefinitionHash
@@ -462,14 +462,14 @@ func (s *Service) previewTopology(env topology.Env, in TopologyInput, cur *Curre
 		if p.Changed {
 			p.Revision++
 		}
-		base = topology.Plan(cur.Revision.Definition, env, originOf(cur.Topology.ID, cur.Topology.CurrentRevision, cur.Revision.Definition)).Plan
+		base = topology.Resolve(cur.Revision.Definition, env, originOf(cur.Topology.ID, cur.Topology.CurrentRevision, cur.Revision.Definition)).Resolved
 	} else {
 		p.Changed = true
 	}
 
-	p.PlanResult = topology.Plan(def, env, originOf(p.TopologyID, p.Revision, def))
+	p.Resolution = topology.Resolve(def, env, originOf(p.TopologyID, p.Revision, def))
 	p.Violations = append(p.Violations, topology.UnknownTenants(def, func(n string) bool { return names[n] })...)
-	p.Changes = nonNil(topology.Diff(base, p.Plan))
+	p.Changes = nonNil(topology.Diff(base, p.Resolved))
 	return p
 }
 

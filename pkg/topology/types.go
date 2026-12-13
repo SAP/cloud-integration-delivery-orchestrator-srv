@@ -1,6 +1,6 @@
 // Package topology implements the delivery topology model of RFC 032:
-// YAML/JSON codec, structural validation, plan (member resolution and
-// execution plan generation) and execution plan diff.
+// YAML/JSON codec, structural validation, environment resolution (member
+// resolution and ResolvedTopology generation), approval verification and diff.
 //
 // The model itself is db.TopologyDefinition. Everything in this package is a
 // pure function: no database, no network. Callers collect an environment
@@ -10,9 +10,9 @@ package topology
 import "github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 
 const (
-	SchemaVersion = 1
-	KindTopology  = "DeliveryTopology"
-	PlanVersion   = 1
+	SchemaVersion           = 1
+	KindTopology            = "DeliveryTopology"
+	ResolvedTopologyVersion = 1
 )
 
 // Aliases of the db model, not separate types.
@@ -33,7 +33,7 @@ func NewDocument(def Definition) Document {
 	return Document{SchemaVersion: SchemaVersion, Kind: KindTopology, TopologyDefinition: def}
 }
 
-// IssueCode and Issue live in db so DeliveryRequest can store ExecutionPlan
+// IssueCode and Issue live in db so DeliveryRequest can store ResolvedTopology
 // without an import cycle (P2 Decision 2).
 type (
 	IssueCode = db.IssueCode

@@ -1,11 +1,9 @@
 package handler
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
@@ -25,11 +23,7 @@ func (h *Handler) TriggerVersionCompareHandler(ctx *gin.Context) {
 	triggeredBy := service.UserEmail(ctx)
 	result, err := h.svc.TriggerVersionCompare(uint(id), triggeredBy)
 	if err != nil {
-		if errors.Is(err, service.ErrRuleNoTopology) {
-			FailCode(ctx, http.StatusBadRequest, "RULE_NO_TOPOLOGY", err.Error())
-			return
-		}
-		Fail(ctx, http.StatusInternalServerError, err.Error())
+		FailErr(ctx, err)
 		return
 	}
 
@@ -132,15 +126,7 @@ func (h *Handler) HandlePreviewDRFromMismatch(ctx *gin.Context) {
 
 	resp, err := h.svc.PreviewDRFromMismatch(uint(id))
 	if err != nil {
-		errMsg := err.Error()
-		switch {
-		case strings.Contains(errMsg, "not found"):
-			Fail(ctx, http.StatusNotFound, errMsg)
-		case strings.Contains(errMsg, "no design-time mismatches"):
-			Fail(ctx, http.StatusConflict, errMsg)
-		default:
-			Fail(ctx, http.StatusInternalServerError, errMsg)
-		}
+		FailErr(ctx, err)
 		return
 	}
 
@@ -165,28 +151,7 @@ func (h *Handler) HandleCreateDRFromMismatch(ctx *gin.Context) {
 	user := service.UserID(ctx)
 	resp, err := h.svc.CreateDRFromMismatch(ctx.Request.Context(), uint(id), req, user)
 	if err != nil {
-		var blocked *service.ExecutionPlanBlockedError
-		errMsg := err.Error()
-		switch {
-		case errors.Is(err, service.ErrRuleNoTopology):
-			FailCode(ctx, http.StatusBadRequest, "RULE_NO_TOPOLOGY", errMsg)
-		case errors.Is(err, service.ErrSnapshotSourceMismatch):
-			FailCode(ctx, http.StatusBadRequest, "SNAPSHOT_EXPIRED", errMsg)
-		case errors.As(err, &blocked):
-			FailCodeErrors(ctx, http.StatusBadRequest, "EXECUTION_PLAN_BLOCKED", blocked.Error(), blocked.Issues)
-		case errors.Is(err, service.ErrTopologyNotFound):
-			FailCode(ctx, http.StatusBadRequest, "TOPOLOGY_NOT_FOUND", errMsg)
-		case strings.Contains(errMsg, "not found"):
-			Fail(ctx, http.StatusNotFound, errMsg)
-		case strings.Contains(errMsg, "completedAt mismatch"):
-			Fail(ctx, http.StatusConflict, errMsg)
-		case strings.Contains(errMsg, "artifactKeys must not be empty"),
-			strings.Contains(errMsg, "jira link is required"),
-			strings.Contains(errMsg, "no artifacts passed validation"):
-			FailErrors(ctx, http.StatusBadRequest, errMsg, resp.Summary)
-		default:
-			Fail(ctx, http.StatusInternalServerError, errMsg)
-		}
+		FailErr(ctx, err)
 		return
 	}
 

@@ -56,13 +56,13 @@ func setupSyncFixture(t *testing.T) syncFixture {
 		Name:           "Sync Test DR " + suffix,
 		SourceTenantID: source.ID,
 		DeliveryRuleID: rule.ID,
-		ExecutionPlan: &db.ExecutionPlan{
-			PlanVersion:   1,
+		ResolvedTopology: &db.ResolvedTopology{
+			Version:       1,
 			TransportMode: db.TransportModeTMS,
 			Origin:        db.Origin{TopologyID: *rule.TopologyID, TopologyName: "sync-topo", Revision: 1, GeneratedAt: now},
-			Stages: []db.PlanStage{
-				{Name: "source", Role: db.RoleSource, Members: []db.PlanMember{{TenantID: source.ID, Tenant: source.Name}}},
-				{Name: "target", Role: db.RoleStage, Upstream: "source", Members: []db.PlanMember{{TenantID: target.ID, Tenant: target.Name}}},
+			Stages: []db.ResolvedStage{
+				{Name: "source", Role: db.RoleSource, Members: []db.ResolvedMember{{TenantID: source.ID, Tenant: source.Name}}},
+				{Name: "target", Role: db.RoleStage, Upstream: "source", Members: []db.ResolvedMember{{TenantID: target.ID, Tenant: target.Name}}},
 			},
 		},
 		AggregateStatus: lifecycle.AggPending,

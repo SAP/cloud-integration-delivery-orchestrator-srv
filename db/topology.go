@@ -87,9 +87,9 @@ const (
 	ThresholdAny      Threshold = "ANY"
 )
 
-// ── Execution plan types (RFC 032 02 §2.4, P2 Decision 2) ───────────────────
-// Placed in db so DeliveryRequest can embed *ExecutionPlan without creating a
-// db <-> pkg/topology import cycle; pkg/topology re-exports these via aliases.
+// ── Resolved topology types (RFC 032 02 §2.4, P2 Decision 2) ────────────────
+// Placed in db so DeliveryRequest can embed *ResolvedTopology without creating
+// a db <-> pkg/topology import cycle; pkg/topology re-exports these via aliases.
 
 // IssueCode identifies a structural error, a warning or a DR-creation rejection.
 type IssueCode string
@@ -104,7 +104,8 @@ type Issue struct {
 	Message string    `json:"message"`
 }
 
-// Origin identifies the topology revision and timestamp that produced a plan.
+// Origin identifies the topology revision and timestamp that produced a
+// ResolvedTopology.
 type Origin struct {
 	TopologyID   uint      `json:"topologyId"`
 	TopologyName string    `json:"topologyName"`
@@ -112,16 +113,17 @@ type Origin struct {
 	GeneratedAt  time.Time `json:"generatedAt"`
 }
 
-// ExecutionPlan is the output of plan (02 §2.4) stored on a DeliveryRequest.
-type ExecutionPlan struct {
-	PlanVersion   int           `json:"planVersion"`
-	Origin        Origin        `json:"origin"`
-	TransportMode TransportMode `json:"transportMode"`
-	Stages        []PlanStage   `json:"stages"`
-	Report        Report        `json:"report"`
+// ResolvedTopology is the concrete topology resolved against a point-in-time
+// environment (02 §2.4) and stored on a DeliveryRequest.
+type ResolvedTopology struct {
+	Version       int              `json:"version"`
+	Origin        Origin           `json:"origin"`
+	TransportMode TransportMode    `json:"transportMode"`
+	Stages        []ResolvedStage  `json:"stages"`
+	Report        ResolutionReport `json:"report"`
 }
 
-// Role distinguishes the source stage from the other stages in a plan.
+// Role distinguishes the source stage from the other stages in a resolved topology.
 type Role string
 
 const (
@@ -129,26 +131,26 @@ const (
 	RoleStage  Role = "STAGE"
 )
 
-type PlanStage struct {
-	Name     string       `json:"name"`
-	Role     Role         `json:"role"`
-	Upstream string       `json:"upstream,omitempty"`
-	Entry    *StageEntry  `json:"entry,omitempty"`
-	Exit     *StageExit   `json:"exit,omitempty"`
-	Members  []PlanMember `json:"members"`
+type ResolvedStage struct {
+	Name     string           `json:"name"`
+	Role     Role             `json:"role"`
+	Upstream string           `json:"upstream,omitempty"`
+	Entry    *StageEntry      `json:"entry,omitempty"`
+	Exit     *StageExit       `json:"exit,omitempty"`
+	Members  []ResolvedMember `json:"members"`
 }
 
-type PlanMember struct {
+type ResolvedMember struct {
 	TenantID uint   `json:"tenantId"`
 	Tenant   string `json:"tenant"`
 }
 
-type Report struct {
+type ResolutionReport struct {
 	Excluded []Exclusion `json:"excluded,omitempty"`
 	Warnings []Issue     `json:"warnings,omitempty"`
 }
 
-// Cause is why a matched tenant is not a plan member (02 §2.4).
+// Cause is why a matched tenant is not a resolved member (02 §2.4).
 type Cause string
 
 const (

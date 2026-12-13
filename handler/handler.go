@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	gh "github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/github"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/xsuaa"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
@@ -63,6 +65,32 @@ func FailCode(c *gin.Context, status int, code, message string) {
 // FailCodeErrors sends an error response with code + message + structured error details.
 func FailCodeErrors(c *gin.Context, status int, code, message string, errors any) {
 	c.AbortWithStatusJSON(status, gin.H{"code": code, "message": message, "errors": errors})
+}
+
+// FailErr translates any error returned by the service layer into an HTTP
+// response via the errcode.APIError behavioral interface (modeled on
+// Kubernetes ErrorToAPIStatus). Unclassified errors default to 500.
+func FailErr(c *gin.Context, err error) {
+	var apiErr errcode.APIError
+	if errors.As(err, &apiErr) {
+		st := apiErr.APIStatus()
+		status := http.StatusInternalServerError
+		switch st.Kind {
+		case errcode.KindInvalid:
+			status = http.StatusBadRequest
+		case errcode.KindNotFound:
+			status = http.StatusNotFound
+		case errcode.KindConflict:
+			status = http.StatusConflict
+		}
+		if st.Details != nil {
+			FailCodeErrors(c, status, st.Code, err.Error(), st.Details)
+		} else {
+			FailCode(c, status, st.Code, err.Error())
+		}
+		return
+	}
+	Fail(c, http.StatusInternalServerError, err.Error())
 }
 
 // RedirectSPA issues a 302 back to the SPA after a browser-facing callback,
@@ -265,6 +293,7 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 		drOperate.PUT("/deliveryRequest/updateOps", h.HandleUpdateOps)
 		drOperate.POST("/deliveryRequest/requestApproval", h.HandleRequestApproval)
 		drOperate.POST("/deliveryRequest/approve", h.HandleApproveDeliveryRequest)
+		drOperate.POST("/deliveryRequest/:id/refreshTopology", h.HandleRefreshTopology)
 		drOperate.POST("/deliveryRequest/cancel", h.HandleCancelDr)
 		drOperate.GET("/uaa/search/:email", h.HandleUaaUserEmailSearch)
 		drOperate.GET("/uaa/id/:id", h.HandleUaaUserIDSearch)

@@ -138,7 +138,7 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 	}
 	changed := strings.Replace(handlerTopoYAML, "transportMode: DIRECT", "description: changed\ntransportMode: DIRECT", 1)
 	w = call(r, "PUT", base+"?baseRevision=1&dryRun=true", "application/yaml", changed, allScopes)
-	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || w.Code != 200 || preview.Data.Result.Revision != 2 || preview.Data.Result.Plan == nil || preview.Data.Result.Plan.Origin.Revision != 2 {
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || w.Code != 200 || preview.Data.Result.Revision != 2 || preview.Data.Result.Resolved == nil || preview.Data.Result.Resolved.Origin.Revision != 2 {
 		t.Fatalf("update dry-run must return revision 2: %v %d %s", err, w.Code, w.Body.String())
 	}
 	if w = call(r, "PUT", base+"?baseRevision=1", "application/yaml", changed, allScopes); w.Code != 200 || !strings.Contains(w.Body.String(), `"revision":2`) {

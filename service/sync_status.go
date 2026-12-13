@@ -134,11 +134,11 @@ func (s *Service) SyncDeliveryStatus(ctx context.Context, deliveryRequestID uint
 	if dr.AggregateStatus == lifecycle.AggCanceled {
 		return fmt.Errorf("delivery request %d is already canceled", deliveryRequestID)
 	}
-	if dr.ExecutionPlan == nil {
-		return fmt.Errorf("delivery request %d has no execution plan", deliveryRequestID)
+	if dr.ResolvedTopology == nil {
+		return fmt.Errorf("delivery request %d has no resolved topology", deliveryRequestID)
 	}
-	if dr.ExecutionPlan.TransportMode != db.TransportModeTMS {
-		return fmt.Errorf("delivery request %d uses transport mode %s, which is not supported by TMS sync", deliveryRequestID, dr.ExecutionPlan.TransportMode)
+	if dr.ResolvedTopology.TransportMode != db.TransportModeTMS {
+		return fmt.Errorf("delivery request %d uses transport mode %s, which is not supported by TMS sync", deliveryRequestID, dr.ResolvedTopology.TransportMode)
 	}
 
 	// sync import/deploy state after approval
@@ -302,10 +302,10 @@ func (s *Service) syncImportState(ctx context.Context, deliveryRequestID uint, u
 		}
 	}
 
-	// Build a set of target TMS node IDs from the DR's execution plan non-source
+	// Build a set of target TMS node IDs from the DR's resolved topology non-source
 	// members' current tenant bindings (RFC 032 P2 Decision 8; replaced by
 	// observational sync in P3).
-	targetTenants, err := s.ExecutionPlanTenants(ctx, dr.ExecutionPlan, false)
+	targetTenants, err := s.ResolvedTopologyTenants(ctx, dr.ResolvedTopology, false)
 	if err != nil {
 		return []db.Condition{{
 			DeliveryRequestID: deliveryRequestID,

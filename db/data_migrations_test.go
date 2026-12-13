@@ -265,7 +265,7 @@ func TestP2DropLegacyTopologyColumns(t *testing.T) {
 	if err := database.First(&gotDR, dr.ID).Error; err != nil {
 		t.Fatalf("historical DR lost: %v", err)
 	}
-	if gotDR.DeliveryRuleID != rule.ID || gotDR.SourceTenantID != tenant.ID || gotDR.ExecutionPlan != nil {
+	if gotDR.DeliveryRuleID != rule.ID || gotDR.SourceTenantID != tenant.ID || gotDR.ResolvedTopology != nil {
 		t.Fatalf("historical DR altered: %+v", gotDR)
 	}
 	var gotOp ArtifactTenantOperation

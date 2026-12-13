@@ -13,16 +13,16 @@ import (
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/topology"
 )
 
-func TestPlanExecutionForRule_UnboundRuleRejected(t *testing.T) {
+func TestResolveTopologyForRule_UnboundRuleRejected(t *testing.T) {
 	svc := newTestService(nil)
 	rule := db.DeliveryRule{Name: "unbound-rule", VersionPattern: "*"}
-	_, _, err := svc.PlanExecutionForRule(context.Background(), &rule)
+	_, _, err := svc.ResolveTopologyForRule(context.Background(), &rule)
 	if !errors.Is(err, ErrRuleNoTopology) {
 		t.Fatalf("expected ErrRuleNoTopology, got %v", err)
 	}
 }
 
-func TestPlanExecutionForRule_FourRejectionsAndI4Violation(t *testing.T) {
+func TestResolveTopologyForRule_FourRejectionsAndI4Violation(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("SOURCE_UNAVAILABLE when source tenant is not onboarded", func(t *testing.T) {
@@ -43,8 +43,8 @@ stages:
     members: {selector: {tier: p2prod}}
 `).TopologyID
 
-		_, _, err := f.svc.PlanExecutionForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
-		var blocked *ExecutionPlanBlockedError
+		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
+		var blocked *TopologyResolutionBlockedError
 		if !errors.As(err, &blocked) || !hasWarning(blocked.Issues, topology.RejectSourceUnavailable) {
 			t.Fatalf("expected SOURCE_UNAVAILABLE rejection, got %v", err)
 		}
@@ -66,8 +66,8 @@ stages:
     members: {tenants: [p2-tms-prod]}
 `).TopologyID
 
-		_, _, err := f.svc.PlanExecutionForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
-		var blocked *ExecutionPlanBlockedError
+		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
+		var blocked *TopologyResolutionBlockedError
 		if !errors.As(err, &blocked) || !hasWarning(blocked.Issues, topology.RejectTmsUnreadable) {
 			t.Fatalf("expected TMS_UNREADABLE rejection, got %v", err)
 		}
@@ -88,8 +88,8 @@ stages:
     members: {selector: {tier: missing}}
 `).TopologyID
 
-		_, _, err := f.svc.PlanExecutionForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
-		var blocked *ExecutionPlanBlockedError
+		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
+		var blocked *TopologyResolutionBlockedError
 		if !errors.As(err, &blocked) || !hasWarning(blocked.Issues, topology.RejectStageEmpty) {
 			t.Fatalf("expected STAGE_EMPTY rejection, got %v", err)
 		}
@@ -116,8 +116,8 @@ stages:
     members: {tenants: [p2-n-prod]}
 `).TopologyID
 
-		_, _, err := f.svc.PlanExecutionForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
-		var blocked *ExecutionPlanBlockedError
+		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
+		var blocked *TopologyResolutionBlockedError
 		if !errors.As(err, &blocked) || !hasWarning(blocked.Issues, topology.RejectStageBelowN) {
 			t.Fatalf("expected STAGE_BELOW_N rejection, got %v", err)
 		}
@@ -148,8 +148,8 @@ stages:
 			t.Fatal(err)
 		}
 
-		_, _, err := f.svc.PlanExecutionForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
-		var blocked *ExecutionPlanBlockedError
+		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
+		var blocked *TopologyResolutionBlockedError
 		if !errors.As(err, &blocked) || !hasWarning(blocked.Issues, topology.ErrTenantInManyStages) {
 			t.Fatalf("expected I4 TENANT_IN_MULTIPLE_STAGES to block DR creation, got %v", err)
 		}

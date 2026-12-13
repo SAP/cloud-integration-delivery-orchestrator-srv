@@ -1,11 +1,11 @@
 package handler
 
 import (
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 )
 
 // add approvers to delivery request
@@ -33,18 +33,22 @@ func (h *Handler) HandleRequestApproval(ctx *gin.Context) {
 
 func (h *Handler) HandleApproveDeliveryRequest(ctx *gin.Context) {
 	var approvalReq struct {
-		DrID    uint   `json:"deliveryRequestId"`
-		Comment string `json:"comment"`
+		DrID       uint   `json:"deliveryRequestId"`
+		Comment    string `json:"comment"`
+		ContentSeq *int   `json:"contentSeq"`
 	}
 	if err := ctx.ShouldBindJSON(&approvalReq); err != nil {
 		Fail(ctx, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if approvalReq.ContentSeq == nil {
+		Fail(ctx, http.StatusBadRequest, "contentSeq is required")
+		return
+	}
 	user := service.UserID(ctx)
-	var dr *db.DeliveryRequest
-	var err error
-	if dr, err = h.svc.Approve(approvalReq.DrID, user); err != nil {
-		Fail(ctx, http.StatusInternalServerError, err.Error())
+	dr, err := h.svc.Approve(ctx.Request.Context(), approvalReq.DrID, user, *approvalReq.ContentSeq)
+	if err != nil {
+		FailErr(ctx, err)
 		return
 	}
 	OK(ctx, dr)

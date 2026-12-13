@@ -69,7 +69,7 @@ type LabelMembershipChange struct {
 type LabelExecutionChange struct {
 	TopologyID uint   `json:"topologyId"`
 	Topology   string `json:"topology"`
-	topology.PlanChange
+	topology.TopologyChange
 	Excluded []topology.Exclusion `json:"excluded,omitempty"`
 }
 
@@ -213,18 +213,18 @@ type labelEffect struct {
 // ready or not reachable is reported as a warning.
 func labelEffectOn(t CurrentTopology, envBefore, envAfter topology.Env, tenantID uint, tenantName string) labelEffect {
 	origin := originOf(t.Topology.ID, t.Topology.CurrentRevision, t.Revision.Definition)
-	planBefore := topology.Plan(t.Revision.Definition, envBefore, origin)
-	planAfter := topology.Plan(t.Revision.Definition, envAfter, origin)
+	resBefore := topology.Resolve(t.Revision.Definition, envBefore, origin)
+	resAfter := topology.Resolve(t.Revision.Definition, envAfter, origin)
 	e := labelEffect{
-		stagesBefore:     planBefore.Membership[tenantID],
-		stagesAfter:      planAfter.Membership[tenantID],
-		executionChanges: labelExecutionChanges(t, planBefore.Plan, planAfter.Plan),
+		stagesBefore:     resBefore.Membership[tenantID],
+		stagesAfter:      resAfter.Membership[tenantID],
+		executionChanges: labelExecutionChanges(t, resBefore.Resolved, resAfter.Resolved),
 	}
 	// Every violation naming the edited tenant blocks its label change; callers
 	// must not assume a single code (on a stored revision it is I4 today).
 	// Violations naming other tenants predate the change: a label change
 	// cannot move other tenants.
-	for _, v := range planAfter.Violations {
+	for _, v := range resAfter.Violations {
 		if slices.Contains(v.Tenants, tenantName) {
 			v.Message = fmt.Sprintf("topology %q: %s", t.Topology.Name, v.Message)
 			e.violations = append(e.violations, v)
@@ -232,13 +232,13 @@ func labelEffectOn(t CurrentTopology, envBefore, envAfter topology.Env, tenantID
 	}
 	// DR-creation rejections do not block label apply, so the ones this change
 	// introduces are warnings; those that existed before belong to the topology.
-	for _, r := range newRejections(planBefore.Rejections, planAfter.Rejections) {
+	for _, r := range newRejections(resBefore.Rejections, resAfter.Rejections) {
 		r.Message = fmt.Sprintf("topology %q: DR creation would be rejected: %s", t.Topology.Name, r.Message)
 		e.warnings = append(e.warnings, r)
 	}
 
 	e.change = labelMembershipChange(t, e.stagesBefore, e.stagesAfter)
-	e.warnings = append(e.warnings, labelEntryWarnings(planAfter, tenantID, tenantName, e.change)...)
+	e.warnings = append(e.warnings, labelEntryWarnings(resAfter, tenantID, tenantName, e.change)...)
 	return e
 }
 
@@ -263,16 +263,16 @@ func labelMembershipChange(t CurrentTopology, before, after []string) *LabelMemb
 // labelEntryWarnings adds readiness / reachability hints only for the edited
 // tenant entering a stage. It cannot suppress topology-wide member deltas or
 // newly introduced rejections, which labelEffectOn collects separately.
-func labelEntryWarnings(plan topology.PlanResult, tenantID uint, tenantName string, change *LabelMembershipChange) []topology.Issue {
-	if change == nil || change.ToStage == "" || plan.Plan == nil {
+func labelEntryWarnings(res topology.Resolution, tenantID uint, tenantName string, change *LabelMembershipChange) []topology.Issue {
+	if change == nil || change.ToStage == "" || res.Resolved == nil {
 		return nil
 	}
 	var warnings []topology.Issue
-	if reason, unknown := reachabilityUnknown(plan); unknown {
+	if reason, unknown := reachabilityUnknown(res); unknown {
 		warnings = append(warnings, topology.Issue{Code: LabelWarnReachabilityUnknown, Stage: change.ToStage, Tenants: []string{tenantName},
 			Message: fmt.Sprintf("enters stage %q of topology %q but its reachability cannot be verified: %s", change.ToStage, change.Topology, reason)})
 	}
-	for _, x := range plan.Plan.Report.Excluded {
+	for _, x := range res.Resolved.Report.Excluded {
 		if x.TenantID != tenantID {
 			continue
 		}
@@ -288,16 +288,16 @@ func labelEntryWarnings(plan topology.PlanResult, tenantID uint, tenantName stri
 	return warnings
 }
 
-// labelExecutionChanges projects only member deltas from the shared planner.
+// labelExecutionChanges projects only member deltas from the shared resolver.
 // It is independent of the edited tenant's JOIN / LEAVE / MOVE classification:
 // leaving an upstream stage can exclude downstream tenants without emptying it.
-func labelExecutionChanges(t CurrentTopology, before, after *topology.ExecutionPlan) []LabelExecutionChange {
+func labelExecutionChanges(t CurrentTopology, before, after *topology.ResolvedTopology) []LabelExecutionChange {
 	var out []LabelExecutionChange
 	for _, change := range topology.Diff(before, after) {
 		if change.Kind != topology.ChangeMembersAdded && change.Kind != topology.ChangeMembersLeft {
 			continue
 		}
-		e := LabelExecutionChange{TopologyID: t.Topology.ID, Topology: t.Topology.Name, PlanChange: change}
+		e := LabelExecutionChange{TopologyID: t.Topology.ID, Topology: t.Topology.Name, TopologyChange: change}
 		if change.Kind == topology.ChangeMembersLeft {
 			for _, x := range after.Report.Excluded {
 				if x.Stage == change.Stage && slices.Contains(change.Tenants, x.Tenant) {
@@ -310,12 +310,12 @@ func labelExecutionChanges(t CurrentTopology, before, after *topology.ExecutionP
 	return out
 }
 
-// reachabilityUnknown reports whether plan could not check R1/R2 because the
-// cTMS graph was unreadable (R3), with the reason. A tenant entering a stage
+// reachabilityUnknown reports whether resolution could not check R1/R2 because
+// the cTMS graph was unreadable (R3), with the reason. A tenant entering a stage
 // then shows no UNREACHABLE exclusion, which must not read as "reachable"; and
 // R3 holds before and after a label change, so newRejections never reports it.
-func reachabilityUnknown(plan topology.PlanResult) (string, bool) {
-	for _, r := range plan.Rejections {
+func reachabilityUnknown(res topology.Resolution) (string, bool) {
+	for _, r := range res.Rejections {
 		if r.Code == topology.RejectTmsUnreadable {
 			return r.Message, true
 		}
@@ -454,12 +454,12 @@ func (s *Service) TenantTopologies(ctx context.Context, tenantID uint) ([]Tenant
 	out := []TenantTopologyMembership{}
 	for _, t := range tops {
 		def := t.Revision.Definition
-		res := topology.Plan(def, env, originOf(t.Topology.ID, t.Topology.CurrentRevision, def))
+		res := topology.Resolve(def, env, originOf(t.Topology.ID, t.Topology.CurrentRevision, def))
 		for _, stage := range res.Membership[tenantID] {
 			m := TenantTopologyMembership{TopologyID: t.Topology.ID, Topology: t.Topology.Name, TransportMode: def.TransportMode,
 				Stage: stage, Status: MembershipMember}
-			if res.Plan != nil {
-				for _, x := range res.Plan.Report.Excluded {
+			if res.Resolved != nil {
+				for _, x := range res.Resolved.Report.Excluded {
 					if x.TenantID == tenantID && x.Stage == stage {
 						m.Status, m.Detail = MembershipStatus(x.Cause), x.Detail
 					}

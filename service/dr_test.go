@@ -269,9 +269,18 @@ func setupApproveTest(t *testing.T, trNumber string) approveTestSetup {
 	testDB.Save(&rule)
 
 	dr := seedDeliveryRequest(t, tc, db.DeliveryRequest{
-		Name:            "Approve DR " + suffix,
-		DeliveryRuleID:  rule.ID,
-		SourceTenantID:  source.ID,
+		Name:           "Approve DR " + suffix,
+		DeliveryRuleID: rule.ID,
+		SourceTenantID: source.ID,
+		ResolvedTopology: &db.ResolvedTopology{
+			Version:       1,
+			Origin:        db.Origin{TopologyID: *rule.TopologyID, TopologyName: "appr-topo", Revision: 1},
+			TransportMode: db.TransportModeDirect,
+			Stages: []db.ResolvedStage{
+				{Name: "source", Role: db.RoleSource, Members: []db.ResolvedMember{{TenantID: source.ID, Tenant: source.Name}}},
+				{Name: "target", Role: db.RoleStage, Upstream: "source", Members: []db.ResolvedMember{{TenantID: target.ID, Tenant: target.Name}}},
+			},
+		},
 		AggregateStatus: lifecycle.AggWaitingApprove,
 		CreatedBy:       "creator-user",
 		UpdatedBy:       "creator-user",
@@ -349,7 +358,7 @@ func TestApprove_MissingTR(t *testing.T) {
 	tmsMock := &mockTMSClient{}
 	svc := newTestService(nil, testServiceOpts{tms: tmsMock})
 
-	_, err := svc.Approve(s.dr.ID, "approver-user")
+	_, err := svc.Approve(context.Background(), s.dr.ID, "approver-user", s.dr.ContentSeq)
 	if err == nil {
 		t.Fatal("Approve with missing TR should fail")
 	}
@@ -498,7 +507,7 @@ func TestApprove_AllTRPresent(t *testing.T) {
 
 	svc := newTestService(nil, testServiceOpts{tms: tmsMock})
 
-	dr, err := svc.Approve(s.dr.ID, "approver-user")
+	dr, err := svc.Approve(context.Background(), s.dr.ID, "approver-user", s.dr.ContentSeq)
 	if err != nil {
 		t.Fatalf("Approve with valid TR should succeed, got: %v", err)
 	}
@@ -538,7 +547,7 @@ func TestApprove_ConditionWrittenWhenNotifierFails(t *testing.T) {
 	failNotifier := &failingNotifier{err: fmt.Errorf("mail service destination 'SMTP_MAIL' not found")}
 	svc := newTestService(nil, testServiceOpts{tms: tmsMock, notifier: failNotifier})
 
-	dr, err := svc.Approve(s.dr.ID, "approver-user")
+	dr, err := svc.Approve(context.Background(), s.dr.ID, "approver-user", s.dr.ContentSeq)
 	if err != nil {
 		t.Fatalf("Approve should succeed even when notifier fails, got: %v", err)
 	}

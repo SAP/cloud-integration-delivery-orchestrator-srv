@@ -101,7 +101,7 @@ func TestCreateTopology_DryRunAndApply(t *testing.T) {
 	ctx := context.Background()
 
 	dry, err := f.svc.CreateTopology(ctx, yamlInput(t, p1TopoYAML), "alice", true)
-	if err != nil || len(dry.Violations) != 0 || dry.Plan == nil {
+	if err != nil || len(dry.Violations) != 0 || dry.Resolved == nil {
 		t.Fatalf("dry-run: %v %+v", err, dry)
 	}
 	var n int64
@@ -111,7 +111,7 @@ func TestCreateTopology_DryRunAndApply(t *testing.T) {
 	}
 
 	p := f.create(p1TopoYAML)
-	if p.TopologyID == 0 || p.Revision != 1 || p.Plan.Origin.TopologyID != p.TopologyID {
+	if p.TopologyID == 0 || p.Revision != 1 || p.Resolved.Origin.TopologyID != p.TopologyID {
 		t.Fatalf("unexpected preview %+v", p)
 	}
 	var rev db.DeliveryTopologyRevision
@@ -124,7 +124,7 @@ func TestCreateTopology_DryRunAndApply(t *testing.T) {
 	if err != nil || cur.Revision.Definition.Stages[0].Members.Tenants[0] != "p1-src" {
 		t.Fatalf("detail: %v %+v", err, cur.Revision.Definition)
 	}
-	if got := plan.Plan.Stages[1].Members; len(got) != 1 || got[0].Tenant != "p1-prod-a" {
+	if got := plan.Resolved.Stages[1].Members; len(got) != 1 || got[0].Tenant != "p1-prod-a" {
 		t.Fatalf("plan members %+v", got)
 	}
 }
@@ -165,7 +165,7 @@ func TestUpdateTopology_Revisions(t *testing.T) {
 	// Real change → revision 2, diff shows added member.
 	changed := strings.Replace(p1TopoYAML, "selector: {tier: p1prod}", "selector: {tier: p1prod}\n      tenants: [p1-prod-b]", 1)
 	p, err = f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, changed), "bob", false)
-	if err != nil || !p.Changed || p.Revision != 2 || p.Plan.Origin.Revision != 2 || revisionCount(t, id) != 2 {
+	if err != nil || !p.Changed || p.Revision != 2 || p.Resolved.Origin.Revision != 2 || revisionCount(t, id) != 2 {
 		t.Fatalf("update: %v %+v", err, p)
 	}
 	if len(p.Changes) != 1 || p.Changes[0].Kind != topology.ChangeMembersAdded {
@@ -216,22 +216,22 @@ func TestTopologyPreviewRevisionIsShared(t *testing.T) {
 	f.tenant("p1-src", 0, nil)
 	ctx := context.Background()
 	preview, err := f.svc.CreateTopology(ctx, yamlInput(t, p1TopoYAML), "alice", true)
-	if err != nil || preview.Revision != 1 || preview.Plan.Origin.Revision != preview.Revision {
+	if err != nil || preview.Revision != 1 || preview.Resolved.Origin.Revision != preview.Revision {
 		t.Fatalf("create preview: %v %+v", err, preview)
 	}
 	created := f.create(p1TopoYAML)
-	if created.Revision != preview.Revision || created.Revision != created.Plan.Origin.Revision {
+	if created.Revision != preview.Revision || created.Revision != created.Resolved.Origin.Revision {
 		t.Fatalf("create must share the preview revision: %+v", created)
 	}
 	for index, description := range []string{"second", "third"} {
 		base := index + 1
 		input := yamlInput(t, strings.Replace(p1TopoYAML, "transportMode: DIRECT", "description: "+description+"\ntransportMode: DIRECT", 1))
 		preview, err = f.svc.UpdateTopology(ctx, created.TopologyID, base, input, "bob", true)
-		if err != nil || preview.Revision != base+1 || preview.Plan.Origin.Revision != preview.Revision {
+		if err != nil || preview.Revision != base+1 || preview.Resolved.Origin.Revision != preview.Revision {
 			t.Fatalf("update preview: %v %+v", err, preview)
 		}
 		applied, err := f.svc.UpdateTopology(ctx, created.TopologyID, base, input, "bob", false)
-		if err != nil || applied.Revision != preview.Revision || applied.Revision != applied.Plan.Origin.Revision {
+		if err != nil || applied.Revision != preview.Revision || applied.Revision != applied.Resolved.Origin.Revision {
 			t.Fatalf("update apply: %v %+v", err, applied)
 		}
 		stored, err := f.svc.loadTopology(ctx, created.TopologyID)
@@ -239,7 +239,7 @@ func TestTopologyPreviewRevisionIsShared(t *testing.T) {
 			t.Fatalf("stored revision differs from preview: %v %+v", err, stored)
 		}
 		noop, err := f.svc.UpdateTopology(ctx, created.TopologyID, applied.Revision, input, "bob", false)
-		if err != nil || noop.Changed || noop.Revision != applied.Revision || noop.Revision != noop.Plan.Origin.Revision || revisionCount(t, created.TopologyID) != int64(applied.Revision) {
+		if err != nil || noop.Changed || noop.Revision != applied.Revision || noop.Revision != noop.Resolved.Origin.Revision || revisionCount(t, created.TopologyID) != int64(applied.Revision) {
 			t.Fatalf("no-op must reuse the current revision: %v %+v", err, noop)
 		}
 	}
@@ -263,14 +263,14 @@ func TestUpdateTopology_NoChangePlanOrigin(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p, err := f.svc.UpdateTopology(ctx, id, 1, yamlInput(t, c.yaml), "bob", c.dryRun)
-			if err != nil || p.Changed || p.Plan == nil {
+			if err != nil || p.Changed || p.Resolved == nil {
 				t.Fatalf("no-op: err=%v preview=%+v", err, p)
 			}
-			if p.Plan.Origin.TopologyID != id || p.Plan.Origin.Revision != 1 {
-				t.Fatalf("no-op must use current origin: %+v", p.Plan.Origin)
+			if p.Resolved.Origin.TopologyID != id || p.Resolved.Origin.Revision != 1 {
+				t.Fatalf("no-op must use current origin: %+v", p.Resolved.Origin)
 			}
-			if p.Revision != p.Plan.Origin.Revision {
-				t.Fatalf("response and plan revisions differ: response=%d origin=%d", p.Revision, p.Plan.Origin.Revision)
+			if p.Revision != p.Resolved.Origin.Revision {
+				t.Fatalf("response and plan revisions differ: response=%d origin=%d", p.Revision, p.Resolved.Origin.Revision)
 			}
 			if revisionCount(t, id) != 1 {
 				t.Fatal("no-op must not write a revision")
@@ -288,7 +288,7 @@ func TestUpdateTopology_UnchangedHashDoesNotSkipValidation(t *testing.T) {
 	invalid := strings.Replace(p1TopoYAML, "members: {tenants: [p1-src]}", "members: {tenants: [p1-src]}\n    entry: {requireApproval: true}", 1)
 	for _, dryRun := range []bool{true, false} {
 		p, err := f.svc.UpdateTopology(context.Background(), id, 1, yamlInput(t, invalid), "bob", dryRun)
-		if p.Changed || !hasWarning(p.Violations, topology.ErrSourceGate) || p.Plan != nil {
+		if p.Changed || !hasWarning(p.Violations, topology.ErrSourceGate) || p.Resolved != nil {
 			t.Fatalf("hash equality must not suppress structural validation: %+v", p)
 		}
 		if (dryRun && err != nil) || (!dryRun && !errors.Is(err, ErrTopologyInvalid)) {
@@ -414,7 +414,7 @@ func TestUpdateTopology_Rename(t *testing.T) {
 	if err != nil || p.Revision != 2 {
 		t.Fatalf("rename to a deleted topology's name: %v %+v", err, p)
 	}
-	if cur, plan, _ := f.svc.GetTopology(ctx, id); cur.Topology.Name != "p1-gone" || plan.Plan.Origin.TopologyName != "p1-gone" {
+	if cur, plan, _ := f.svc.GetTopology(ctx, id); cur.Topology.Name != "p1-gone" || plan.Resolved.Origin.TopologyName != "p1-gone" {
 		t.Fatalf("detail after rename: %+v", cur)
 	}
 	if cur, _, _ := f.svc.GetTopology(ctx, other); cur.Topology.Name != "p1-other" {
@@ -478,13 +478,13 @@ func TestTopologyPlan_TmsUnreachable(t *testing.T) {
 	p := f.create(strings.Replace(p1TopoYAML, "DIRECT", "TMS", 1))
 
 	var x *topology.Exclusion
-	for i := range p.Plan.Report.Excluded {
-		if p.Plan.Report.Excluded[i].Tenant == "p1-prod-b" {
-			x = &p.Plan.Report.Excluded[i]
+	for i := range p.Resolved.Report.Excluded {
+		if p.Resolved.Report.Excluded[i].Tenant == "p1-prod-b" {
+			x = &p.Resolved.Report.Excluded[i]
 		}
 	}
 	if x == nil || x.Cause != topology.CauseUnreachable || !strings.Contains(x.Detail, "p1-src") {
-		t.Fatalf("p1-prod-b should be UNREACHABLE: %+v", p.Plan.Report.Excluded)
+		t.Fatalf("p1-prod-b should be UNREACHABLE: %+v", p.Resolved.Report.Excluded)
 	}
 }
 
@@ -588,8 +588,8 @@ func TestTenantLabels_PrefixedKeys(t *testing.T) {
 		t.Fatalf("prefixed labels must apply without normalization: %+v (%v)", applied, err)
 	}
 	_, detailPlan, err := f.svc.GetTopology(ctx, topologyID)
-	if err != nil || detailPlan.Plan == nil || len(detailPlan.Plan.Stages[1].Members) != 1 || detailPlan.Plan.Stages[1].Members[0].TenantID != tenantID {
-		t.Fatalf("prefixed selector must resolve the stored labels: %+v (%v)", detailPlan.Plan, err)
+	if err != nil || detailPlan.Resolved == nil || len(detailPlan.Resolved.Stages[1].Members) != 1 || detailPlan.Resolved.Stages[1].Members[0].TenantID != tenantID {
+		t.Fatalf("prefixed selector must resolve the stored labels: %+v (%v)", detailPlan.Resolved, err)
 	}
 	usage, err := f.svc.LabelUsage(ctx)
 	if err != nil || len(usage) != 1 || usage[0].Key != prefixed || len(usage[0].Values) != 1 || usage[0].Values[0].Value != "p1prod" || usage[0].Values[0].Count != 1 {
