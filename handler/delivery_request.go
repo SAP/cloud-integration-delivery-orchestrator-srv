@@ -148,6 +148,23 @@ func (h *Handler) HandleRefreshTopology(c *gin.Context) {
 	OK(c, dr)
 }
 
+// HandleGetDrDrift returns the informational drift report comparing a
+// non-terminal DR's stored resolved topology against the current revision and
+// live environment of its bound topology (RFC 032 P2 Decision 7).
+func (h *Handler) HandleGetDrDrift(c *gin.Context) {
+	drID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || drID <= 0 {
+		Fail(c, http.StatusBadRequest, "invalid delivery request id")
+		return
+	}
+	report, err := h.svc.GetDrDrift(c.Request.Context(), uint(drID))
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	OK(c, report)
+}
+
 // List all DeliveryRequests
 func (h *Handler) GetAllDr(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))

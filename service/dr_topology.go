@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -19,6 +21,9 @@ import (
 )
 
 var (
+	// ErrDrNotFound is returned when a delivery request ID does not exist.
+	ErrDrNotFound = errcode.NewNotFound("DR_NOT_FOUND", "delivery request not found")
+
 	// ErrRuleNoTopology is returned when creating a DR or running version
 	// compare on a DeliveryRule that has not been bound to a topology yet.
 	ErrRuleNoTopology = errcode.NewInvalid("RULE_NO_TOPOLOGY", "delivery rule is not bound to a topology")
@@ -313,4 +318,126 @@ func formatTopologyRefreshCondition(oldResolved, newResolved *db.ResolvedTopolog
 		}
 	}
 	return header + ": " + strings.Join(parts, "; ")
+}
+
+const (
+	DriftUnavailableTopologyDeleted = "TOPOLOGY_DELETED"
+	DriftUnavailableTmsUnreadable   = "TMS_UNREADABLE"
+)
+
+// DrDriftChange pairs one semantic TopologyChange from Diff(P_snap, P_now)
+// with matching exclusion reasons from P_now.Report.Excluded for members that
+// left a stage (RFC 032 03 §8.8, P2 Decision 7). Does not extend the semantic
+// Diff model itself.
+type DrDriftChange struct {
+	topology.TopologyChange
+	Excluded []topology.Exclusion `json:"excluded,omitempty"`
+}
+
+// DrDriftReport is the informational drift comparison between a DR's stored
+// ResolvedTopology (P_snap) and the live resolution (P_now) of its bound
+// topology (origin.topologyId).
+type DrDriftReport struct {
+	Computed         bool            `json:"computed"`
+	TopologyID       uint            `json:"topologyId,omitempty"`
+	TopologyName     string          `json:"topologyName,omitempty"`
+	SnapRevision     int             `json:"snapRevision,omitempty"`
+	NowRevision      int             `json:"nowRevision,omitempty"`
+	GeneratedAt      *time.Time      `json:"generatedAt,omitempty"`
+	Changes          []DrDriftChange `json:"changes"`
+	Unavailable      string          `json:"unavailable,omitempty"`
+	RuleTopologyNote string          `json:"ruleTopologyNote,omitempty"`
+}
+
+func isTerminalDrStatus(status lifecycle.AggregateStatus) bool {
+	return status == lifecycle.AggDeployed || status == lifecycle.AggCanceled
+}
+
+// GetDrDrift compares a non-terminal DR's stored ResolvedTopology against the
+// current revision and live environment of its bound topology (origin.topologyId)
+// without attributing cause or modifying the DR (RFC 032 03 §8.8, P2 Decision 7).
+func (s *Service) GetDrDrift(ctx context.Context, drID uint) (DrDriftReport, error) {
+	var dr db.DeliveryRequest
+	if err := s.DB.WithContext(ctx).
+		Preload("DeliveryRule").
+		Preload("DeliveryRule.Topology").
+		First(&dr, drID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return DrDriftReport{}, fmt.Errorf("%w: id %d", ErrDrNotFound, drID)
+		}
+		return DrDriftReport{}, err
+	}
+
+	// Historical DRs (no resolved topology) and terminal DRs (DEPLOYED / CANCELED)
+	// skip drift computation entirely.
+	if dr.ResolvedTopology == nil || isTerminalDrStatus(dr.AggregateStatus) {
+		return DrDriftReport{
+			Computed: false,
+			Changes:  []DrDriftChange{},
+		}, nil
+	}
+
+	pSnap := dr.ResolvedTopology
+	origin := pSnap.Origin
+	genAt := origin.GeneratedAt
+	report := DrDriftReport{
+		Computed:     true,
+		TopologyID:   origin.TopologyID,
+		TopologyName: origin.TopologyName,
+		SnapRevision: origin.Revision,
+		GeneratedAt:  &genAt,
+		Changes:      []DrDriftChange{},
+	}
+
+	// Informational note when the DR's DeliveryRule has since been rebound to a
+	// different topology; drift itself still compares only origin.topologyId.
+	if dr.DeliveryRule.TopologyID != nil && *dr.DeliveryRule.TopologyID != origin.TopologyID {
+		currentName := fmt.Sprintf("#%d", *dr.DeliveryRule.TopologyID)
+		if dr.DeliveryRule.Topology != nil {
+			currentName = fmt.Sprintf("%q", dr.DeliveryRule.Topology.Name)
+		}
+		report.RuleTopologyNote = fmt.Sprintf(
+			"Delivery rule %q currently references topology %s; this delivery request remains bound to topology %q.",
+			dr.DeliveryRule.Name, currentName, origin.TopologyName,
+		)
+	}
+
+	cur, err := s.loadTopology(ctx, origin.TopologyID)
+	if err != nil {
+		if errors.Is(err, ErrTopologyNotFound) {
+			report.Unavailable = DriftUnavailableTopologyDeleted
+			return report, nil
+		}
+		return DrDriftReport{}, err
+	}
+
+	report.TopologyName = cur.Topology.Name
+	report.NowRevision = cur.Topology.CurrentRevision
+
+	def := cur.Revision.Definition
+	needTms := def.TransportMode == db.TransportModeTMS
+	env, err := s.TopologyEnv(ctx, needTms)
+	if err != nil {
+		return DrDriftReport{}, err
+	}
+	if needTms && env.Tms == nil {
+		report.Unavailable = DriftUnavailableTmsUnreadable
+		return report, nil
+	}
+
+	res := topology.Resolve(def, env, originOf(cur.Topology.ID, cur.Topology.CurrentRevision, def))
+	rawChanges := topology.Diff(pSnap, res.Resolved)
+	report.Changes = make([]DrDriftChange, 0, len(rawChanges))
+	for _, c := range rawChanges {
+		dc := DrDriftChange{TopologyChange: c}
+		if c.Kind == topology.ChangeMembersLeft && res.Resolved != nil {
+			for _, ex := range res.Resolved.Report.Excluded {
+				if ex.Stage == c.Stage && slices.Contains(c.Tenants, ex.Tenant) {
+					dc.Excluded = append(dc.Excluded, ex)
+				}
+			}
+		}
+		report.Changes = append(report.Changes, dc)
+	}
+	return report, nil
 }

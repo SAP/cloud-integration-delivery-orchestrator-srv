@@ -192,4 +192,14 @@ func TestPhase3_UpdateDrRuleImmutable_RefreshPlan_AndApproveContentSeq(t *testin
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "DR_FROZEN") {
 		t.Fatalf("generateTR on approved DR must return 409 DR_FROZEN, got %d %s", w.Code, w.Body.String())
 	}
+
+	// 7. GET /deliveryRequest/:id/drift (DeliveryRequest.Read): returns 200 with report; unknown id → 404
+	w = call(r, "GET", fmt.Sprintf("/api/v1/deliveryRequest/%d/drift", drID), "", "", "DeliveryRequest.Read")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"computed":true`) || !strings.Contains(w.Body.String(), `"snapRevision":1`) {
+		t.Fatalf("expected 200 drift report, got %d %s", w.Code, w.Body.String())
+	}
+	w = call(r, "GET", "/api/v1/deliveryRequest/999999/drift", "", "", "DeliveryRequest.Read")
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "DR_NOT_FOUND") {
+		t.Fatalf("expected 404 DR_NOT_FOUND for unknown DR drift, got %d %s", w.Code, w.Body.String())
+	}
 }
