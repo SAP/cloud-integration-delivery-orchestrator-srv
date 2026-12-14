@@ -243,6 +243,7 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 		// RFC 032 P1: delivery topologies
 		ruleRead.GET("/deliveryTopology", h.ListTopologies)
 		ruleRead.GET("/deliveryTopology/:id", h.GetTopology)
+		ruleRead.GET("/deliveryTopology/:id/tmsView", h.GetTopologyTmsView)
 		ruleRead.GET("/deliveryTopology/:id/revisions", h.ListTopologyRevisions)
 		ruleRead.GET("/deliveryTopology/:id/revisions/:rev", h.GetTopologyRevision)
 		ruleRead.GET("/deliveryTopology/:id/export", h.ExportTopology)

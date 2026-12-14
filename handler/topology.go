@@ -85,6 +85,19 @@ func (h *Handler) GetTopology(ctx *gin.Context) {
 	})
 }
 
+func (h *Handler) GetTopologyTmsView(ctx *gin.Context) {
+	id, ok := parseTopologyID(ctx)
+	if !ok {
+		return
+	}
+	view, err := h.svc.GetTopologyTmsView(ctx.Request.Context(), id)
+	if err != nil {
+		failTopology(ctx, err, nil)
+		return
+	}
+	OK(ctx, view)
+}
+
 func (h *Handler) ListTopologyRevisions(ctx *gin.Context) {
 	id, ok := parseTopologyID(ctx)
 	if !ok {
@@ -251,6 +264,8 @@ func failTopology(ctx *gin.Context, err error, details any) {
 		FailCode(ctx, http.StatusConflict, "TOPOLOGY_NAME_EXISTS", err.Error())
 	case errors.Is(err, service.ErrTopologyInUse):
 		FailCode(ctx, http.StatusConflict, "TOPOLOGY_IN_USE", err.Error())
+	case errors.Is(err, service.ErrTopologyNotTMS):
+		FailCode(ctx, http.StatusBadRequest, "TOPOLOGY_NOT_TMS", err.Error())
 	default:
 		Fail(ctx, http.StatusInternalServerError, err.Error())
 	}

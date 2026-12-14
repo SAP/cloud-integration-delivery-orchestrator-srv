@@ -525,4 +525,52 @@ func TestLabelsAPI_ExecutionChanges(t *testing.T) {
 	}
 }
 
+func TestTopologyAPI_TmsView(t *testing.T) {
+	r, _ := newTopologyRouter(t)
+
+	// 1. DIRECT topology -> 400 TOPOLOGY_NOT_TMS
+	w := call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, allScopes)
+	if w.Code != 200 {
+		t.Fatalf("create direct: %d %s", w.Code, w.Body.String())
+	}
+	var directResp struct {
+		Data struct {
+			Result struct {
+				TopologyID uint `json:"topologyId"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &directResp)
+	w = call(r, "GET", "/api/v1/deliveryTopology/"+itoa(directResp.Data.Result.TopologyID)+"/tmsView", "", "", "DeliveryRule.Read")
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "TOPOLOGY_NOT_TMS") {
+		t.Fatalf("expected 400 TOPOLOGY_NOT_TMS, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 2. TMS topology -> 200 (unavailable when Central TMS not configured in router fixture)
+	tmsYAML := strings.Replace(handlerTopoYAML, "name: h-topo", "name: h-tms-topo", 1)
+	tmsYAML = strings.Replace(tmsYAML, "transportMode: DIRECT", "transportMode: TMS", 1)
+	w = call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", tmsYAML, allScopes)
+	if w.Code != 200 {
+		t.Fatalf("create tms: %d %s", w.Code, w.Body.String())
+	}
+	var tmsResp struct {
+		Data struct {
+			Result struct {
+				TopologyID uint `json:"topologyId"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &tmsResp)
+	w = call(r, "GET", "/api/v1/deliveryTopology/"+itoa(tmsResp.Data.Result.TopologyID)+"/tmsView", "", "", "DeliveryRule.Read")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"available":false`) {
+		t.Fatalf("expected 200 unavailable tmsView, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. Unknown topology -> 404
+	w = call(r, "GET", "/api/v1/deliveryTopology/999999/tmsView", "", "", "DeliveryRule.Read")
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "TOPOLOGY_NOT_FOUND") {
+		t.Fatalf("expected 404 TOPOLOGY_NOT_FOUND, got %d %s", w.Code, w.Body.String())
+	}
+}
+
 func itoa(n uint) string { return strconv.FormatUint(uint64(n), 10) }

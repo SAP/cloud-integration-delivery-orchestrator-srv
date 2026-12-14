@@ -965,6 +965,59 @@ func TestTopology_RuleReferencesAndDeleteProtection(t *testing.T) {
 	}
 }
 
+func TestGetTopologyTmsView(t *testing.T) {
+	ctx := context.Background()
+	tmsMock := &mockTMSClient{
+		nodes: []db.TransportNode{
+			{ID: 61, Name: "N-61"},
+			{ID: 62, Name: "N-62"},
+			{ID: 63, Name: "N-63"},
+		},
+		routes: []db.TransportRoute{
+			{SourceNodeID: 61, TargetNodeID: 62},
+		},
+	}
+	f := newTopoFixture(t, tmsMock)
+	f.tenant("tv-src", 61, nil)
+	f.tenant("tv-ok", 62, map[string]string{"env": "tv"})
+	f.tenant("tv-miss", 63, map[string]string{"env": "tv"})
+
+	topoID := f.create(`schemaVersion: 1
+kind: DeliveryTopology
+name: tv-tms-topo
+transportMode: TMS
+stages:
+  - name: src
+    members: {tenants: [tv-src]}
+  - name: prod
+    upstream: src
+    members: {selector: {env: tv}}
+`).TopologyID
+
+	view, err := f.svc.GetTopologyTmsView(ctx, topoID)
+	if err != nil {
+		t.Fatalf("GetTopologyTmsView: %v", err)
+	}
+	if !view.Available || len(view.Nodes) != 3 || len(view.Routes) != 1 || view.Routes[0].Kind != topology.TmsRouteSupport {
+		t.Fatalf("unexpected tmsView: %+v", view)
+	}
+	if len(view.MissingRoutes) != 1 || view.MissingRoutes[0].TargetTenant != "tv-miss" {
+		t.Fatalf("expected missing R2 for tv-miss, got %+v", view.MissingRoutes)
+	}
+
+	directID := f.create(`schemaVersion: 1
+kind: DeliveryTopology
+name: tv-direct-topo
+transportMode: DIRECT
+stages:
+  - name: src
+    members: {tenants: [tv-src]}
+`).TopologyID
+	if _, err := f.svc.GetTopologyTmsView(ctx, directID); !errors.Is(err, ErrTopologyNotTMS) {
+		t.Fatalf("expected ErrTopologyNotTMS for DIRECT topology, got %v", err)
+	}
+}
+
 func hasWarning(ws []topology.Issue, code topology.IssueCode) bool {
 	for _, w := range ws {
 		if w.Code == code {

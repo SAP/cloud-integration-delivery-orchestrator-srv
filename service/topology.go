@@ -24,6 +24,7 @@ var (
 	ErrTopologyNameExists       = errors.New("topology name already exists")
 	ErrTopologyRevisionConflict = errors.New("topology has been modified by someone else")
 	ErrTopologyInUse            = errors.New("topology is referenced by delivery rules")
+	ErrTopologyNotTMS           = errors.New("TMS view is only available for TMS-mode topologies")
 )
 
 // TmsReasonReadFailed: Central TMS is loaded but reading nodes / routes failed.
@@ -251,6 +252,24 @@ func (s *Service) GetTopology(ctx context.Context, id uint) (CurrentTopology, to
 	res := topology.Resolve(def, env, originOf(cur.Topology.ID, cur.Topology.CurrentRevision, def))
 	cur.ReferencedByRules = nonNil(refs[id])
 	return *cur, res, nil
+}
+
+// GetTopologyTmsView builds the read-only Central TMS node/route view for a
+// TMS-mode topology's current revision (RFC 032 03 §6.3, P2 Decision 9).
+func (s *Service) GetTopologyTmsView(ctx context.Context, id uint) (topology.TmsView, error) {
+	cur, err := s.loadTopology(ctx, id)
+	if err != nil {
+		return topology.TmsView{}, err
+	}
+	def := cur.Revision.Definition
+	if def.TransportMode != db.TransportModeTMS {
+		return topology.TmsView{}, ErrTopologyNotTMS
+	}
+	env, err := s.TopologyEnv(ctx, true)
+	if err != nil {
+		return topology.TmsView{}, err
+	}
+	return topology.BuildTmsView(def, env), nil
 }
 
 func (s *Service) ListTopologyRevisions(ctx context.Context, id uint) ([]db.DeliveryTopologyRevision, error) {
