@@ -136,9 +136,11 @@ type CpiTenant struct {
 	ContentAssemblyDestStatus     lifecycle.PrerequisiteStatus `gorm:"default:'missing'"`
 	TransportManagementDestStatus lifecycle.PrerequisiteStatus `gorm:"default:'missing'"`
 
-	// TMS node binding.
+	// TMS node binding. Each cTMS Transport Node's destination points to one
+	// specific CPI tenant host & credentials, so an active node ID may be bound
+	// to at most one non-deleted CpiTenant (0 = unbound).
 	TmsSourceNodeName string
-	TmsSourceNodeID   uint
+	TmsSourceNodeID   uint `gorm:"uniqueIndex:ux_cpi_tenants_tms_node,where:deleted_at IS NULL AND tms_source_node_id > 0"`
 
 	// CasEngineDestinationName is the provider-side destination for calling CAS.
 	// Default naming: "CPIDELIVERY_CAS_{tenantID}".  Written by TMS extension bootstrap.

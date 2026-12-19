@@ -64,6 +64,7 @@ func TestBuildTmsView_ClassifiesRoutesAndMatchesResolveReachability(t *testing.T
 
 	res := Resolve(def, env, Origin{TopologyID: 1, TopologyName: def.Name, Revision: 1})
 	view := BuildTmsView(def, env)
+	assertViewMatchesWarnings(t, res, view)
 
 	if !view.Available {
 		t.Fatalf("expected Available=true, got %+v", view)
@@ -136,6 +137,177 @@ func TestBuildTmsView_ClassifiesRoutesAndMatchesResolveReachability(t *testing.T
 			t.Errorf("expected warning %s in view.Warnings, got %+v", code, view.Warnings)
 		}
 	}
+}
+
+// routeWarningStages returns, per warning code, the stages the resolution warns
+// about, so view classifications can be checked against the warnings.
+func routeWarningStages(res Resolution) map[IssueCode]map[string]bool {
+	out := map[IssueCode]map[string]bool{}
+	for _, w := range res.Resolved.Report.Warnings {
+		if out[w.Code] == nil {
+			out[w.Code] = map[string]bool{}
+		}
+		out[w.Code][w.Stage] = true
+	}
+	return out
+}
+
+// assertViewMatchesWarnings checks that every W1 / W2 route in the view has a
+// matching warning on the same stage and vice versa (P2 Decision 9: one
+// classification behind both).
+func assertViewMatchesWarnings(t *testing.T, res Resolution, view TmsView) {
+	t.Helper()
+	warned := routeWarningStages(res)
+	viewed := map[IssueCode]map[string]bool{WarnW1: {}, WarnW2: {}}
+	for _, r := range view.Routes {
+		switch r.Kind {
+		case TmsRouteW1:
+			viewed[WarnW1][r.FromStage] = true
+		case TmsRouteW2:
+			viewed[WarnW2][r.ToStage] = true
+		}
+	}
+	for _, code := range []IssueCode{WarnW1, WarnW2} {
+		for stage := range viewed[code] {
+			if !warned[code][stage] {
+				t.Errorf("view shows a %s route for stage %q without a matching warning", code, stage)
+			}
+		}
+		for stage := range warned[code] {
+			if !viewed[code][stage] {
+				t.Errorf("%s warning on stage %q has no matching route in the view", code, stage)
+			}
+		}
+	}
+}
+
+func TestBuildTmsView_SharedNodeMatchesResolveWarnings(t *testing.T) {
+	// The source tenant s and a not-ready prod candidate q are bound to the same
+	// node 10. A one-to-one node → stage map attributed node 10 to prod and turned
+	// the supporting route 10→30 and the W1 route 10→99 into OTHER.
+	def := Definition{
+		Name:          "shared-node",
+		TransportMode: db.TransportModeTMS,
+		Stages: []Stage{
+			{Name: "src", Members: db.TopologyMembers{Tenants: []string{"s"}}},
+			{Name: "prod", Upstream: "src", Members: db.TopologyMembers{Tenants: []string{"p", "q"}}},
+		},
+	}
+	q := tenant(3, "q", 10, nil)
+	q.TmsReady, q.TmsExtensionState = false, "not_started"
+	e := env(tenant(1, "s", 10, nil), tenant(2, "p", 30, nil), q)
+	e.Tms = &TmsGraph{
+		Nodes:  map[uint]string{10: "N-S", 30: "N-P", 99: "N-EXT"},
+		Routes: []Route{{Source: 10, Target: 30}, {Source: 10, Target: 99}},
+	}
+
+	res := Resolve(def, e, Origin{})
+	view := BuildTmsView(def, e)
+
+	kinds := map[[2]uint]TmsViewRoute{}
+	for _, r := range view.Routes {
+		kinds[[2]uint{r.SourceNodeID, r.TargetNodeID}] = r
+	}
+	if r := kinds[[2]uint{10, 30}]; r.Kind != TmsRouteSupport || r.FromStage != "src" || r.ToStage != "prod" {
+		t.Errorf("route 10→30 = %+v, want SUPPORT src→prod", r)
+	}
+	if r := kinds[[2]uint{10, 99}]; r.Kind != TmsRouteW1 || r.FromStage != "src" {
+		t.Errorf("route 10→99 = %+v, want W1 from src", r)
+	}
+	for _, n := range view.Nodes {
+		if n.NodeID == 10 && n.Stage != "src, prod" {
+			t.Errorf("node 10 stage = %q, want both stages", n.Stage)
+		}
+	}
+	assertViewMatchesWarnings(t, res, view)
+}
+
+func TestBuildTmsView_SharedNodeW2(t *testing.T) {
+	// hotfix's node 10 is shared with a not-ready ctest candidate; the route
+	// 10→30 into prod bypasses ctest and must be W2 in both the warning and the view.
+	def := Definition{
+		Name:          "shared-node-w2",
+		TransportMode: db.TransportModeTMS,
+		Stages: []Stage{
+			{Name: "hotfix", Members: db.TopologyMembers{Tenants: []string{"hf"}}},
+			{Name: "ctest", Upstream: "hotfix", Members: db.TopologyMembers{Tenants: []string{"ct", "ct-pending"}}},
+			{Name: "prod", Upstream: "ctest", Members: db.TopologyMembers{Tenants: []string{"p"}}},
+		},
+	}
+	pending := tenant(4, "ct-pending", 10, nil)
+	pending.TmsReady, pending.TmsExtensionState = false, "not_started"
+	e := env(tenant(1, "hf", 10, nil), tenant(2, "ct", 20, nil), tenant(3, "p", 30, nil), pending)
+	e.Tms = &TmsGraph{
+		Nodes:  map[uint]string{10: "N-HF", 20: "N-CT", 30: "N-P"},
+		Routes: []Route{{Source: 10, Target: 20}, {Source: 20, Target: 30}, {Source: 10, Target: 30}},
+	}
+
+	res := Resolve(def, e, Origin{})
+	view := BuildTmsView(def, e)
+
+	for _, r := range view.Routes {
+		if r.SourceNodeID == 10 && r.TargetNodeID == 30 && (r.Kind != TmsRouteW2 || r.FromStage != "hotfix" || r.ToStage != "prod") {
+			t.Errorf("route 10→30 = %+v, want W2 hotfix→prod", r)
+		}
+	}
+	if !routeWarningStages(res)[WarnW2]["prod"] {
+		t.Errorf("expected a W2 warning on prod, got %+v", res.Resolved.Report.Warnings)
+	}
+	assertViewMatchesWarnings(t, res, view)
+}
+
+func TestResolve_SharedNodeW2NotSwallowedBySupportOrSiblingStage(t *testing.T) {
+	t.Run("route that is both SUPPORT (ctest->prod) and W2 (hotfix->prod) still warns W2", func(t *testing.T) {
+		def := Definition{
+			Name:          "shared-support-w2",
+			TransportMode: db.TransportModeTMS,
+			Stages: []Stage{
+				{Name: "hotfix", Members: db.TopologyMembers{Tenants: []string{"hf"}}},
+				{Name: "ctest", Upstream: "hotfix", Members: db.TopologyMembers{Tenants: []string{"ct"}}},
+				{Name: "prod", Upstream: "ctest", Members: db.TopologyMembers{Tenants: []string{"p"}}},
+			},
+		}
+		// hf and ct share node 10; route 10->10 supports hotfix->ctest and 10->30
+		// simultaneously supports ctest->prod and bypasses from hotfix->prod.
+		e := env(tenant(1, "hf", 10, nil), tenant(2, "ct", 10, nil), tenant(3, "p", 30, nil))
+		e.Tms = &TmsGraph{
+			Nodes:  map[uint]string{10: "N-SHARED", 30: "N-P"},
+			Routes: []Route{{Source: 10, Target: 10}, {Source: 10, Target: 30}},
+		}
+		res := Resolve(def, e, Origin{})
+		if !routeWarningStages(res)[WarnW2]["prod"] {
+			t.Fatalf("expected W2 warning on prod even when 10->30 also supports ctest->prod; warnings=%+v", res.Resolved.Report.Warnings)
+		}
+		view := BuildTmsView(def, e)
+		for _, r := range view.Routes {
+			if r.SourceNodeID == 10 && r.TargetNodeID == 30 && r.Kind != TmsRouteSupport {
+				t.Errorf("view primary kind for 10->30 = %s, want SUPPORT", r.Kind)
+			}
+		}
+	})
+
+	t.Run("sibling stages sharing a target node both receive W2 warning", func(t *testing.T) {
+		def := Definition{
+			Name:          "shared-sibling-w2",
+			TransportMode: db.TransportModeTMS,
+			Stages: []Stage{
+				{Name: "hotfix", Members: db.TopologyMembers{Tenants: []string{"hf"}}},
+				{Name: "ctest", Upstream: "hotfix", Members: db.TopologyMembers{Tenants: []string{"ct"}}},
+				{Name: "prod-eu", Upstream: "ctest", Members: db.TopologyMembers{Tenants: []string{"p-eu"}}},
+				{Name: "prod-us", Upstream: "ctest", Members: db.TopologyMembers{Tenants: []string{"p-us"}}},
+			},
+		}
+		e := env(tenant(1, "hf", 10, nil), tenant(2, "ct", 20, nil), tenant(3, "p-eu", 30, nil), tenant(4, "p-us", 30, nil))
+		e.Tms = &TmsGraph{
+			Nodes:  map[uint]string{10: "N-HF", 20: "N-CT", 30: "N-PROD"},
+			Routes: []Route{{Source: 10, Target: 20}, {Source: 20, Target: 30}, {Source: 10, Target: 30}},
+		}
+		res := Resolve(def, e, Origin{})
+		w2Stages := routeWarningStages(res)[WarnW2]
+		if !w2Stages["prod-eu"] || !w2Stages["prod-us"] {
+			t.Fatalf("expected W2 warning on both prod-eu and prod-us, got %+v", w2Stages)
+		}
+	})
 }
 
 func TestBuildTmsView_UnavailableWhenTmsNil(t *testing.T) {

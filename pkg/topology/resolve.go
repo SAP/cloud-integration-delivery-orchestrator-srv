@@ -2,6 +2,7 @@ package topology
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -432,25 +433,83 @@ func (p *resolver) routeFromAny(tenants []uint, target uint) bool {
 
 // ── 3. route warnings W1–W3 (03 §6.1) ────────────────────────────────────────
 
+// nodeIndex maps cTMS nodes to topology stages. Active CpiTenants bind cTMS
+// nodes 1:1 (ux_cpi_tenants_tms_node), but during an I4-violating dryRun
+// preview or concurrent write window a single tenant can match more than one
+// stage, so a node can still map to multiple stages here.
+type nodeIndex struct {
+	// node → stages of the matched tenants bound to it, ready or not, parents
+	// first. W1–W3 describe the cTMS route configuration: TMS imports and
+	// forwards regardless of the orchestrator's readiness, and readiness is
+	// transient, so "inside the topology" counts every matched tenant.
+	stages map[uint][]int
+	// stage → nodes of its remaining members.
+	remaining map[int]map[uint]bool
+}
+
+func (p *resolver) buildNodeIndex() *nodeIndex {
+	idx := &nodeIndex{stages: map[uint][]int{}, remaining: make(map[int]map[uint]bool, len(p.ord))}
+	for _, i := range p.ord {
+		for _, id := range p.candidates[i] {
+			if n := p.env.Tenants[id].TmsNodeID; n != 0 && !slices.Contains(idx.stages[n], i) {
+				idx.stages[n] = append(idx.stages[n], i)
+			}
+		}
+		set := make(map[uint]bool, len(p.remaining[i]))
+		for _, id := range p.remaining[i] {
+			if n := p.env.Tenants[id].TmsNodeID; n != 0 {
+				set[n] = true
+			}
+		}
+		idx.remaining[i] = set
+	}
+	return idx
+}
+
+// routeSupportsEdge reports whether r directly supports stage's declared edge
+// from its direct upstream (both endpoints on remaining members).
+func (p *resolver) routeSupportsEdge(idx *nodeIndex, r Route, stage int) bool {
+	up, ok := p.stageByName[p.def.Stages[stage].Upstream]
+	if !ok {
+		return false
+	}
+	return idx.remaining[stage][r.Target] && idx.remaining[up][r.Source]
+}
+
+// isW1Route reports whether r leaves a remaining member of stage to a node
+// outside the topology (03 §6.1 W1).
+func (p *resolver) isW1Route(idx *nodeIndex, r Route, stage int) bool {
+	return idx.remaining[stage][r.Source] && len(idx.stages[r.Target]) == 0
+}
+
+// w2AncestorStage reports whether r enters a remaining member of stage from a
+// proper ancestor stage other than stage's direct upstream (03 §6.1 W2),
+// returning the first matching ancestor stage index.
+func (p *resolver) w2AncestorStage(idx *nodeIndex, r Route, stage int) (int, bool) {
+	up, ok := p.stageByName[p.def.Stages[stage].Upstream]
+	if !ok {
+		return -1, false
+	}
+	if !idx.remaining[stage][r.Target] {
+		return -1, false
+	}
+	for _, src := range idx.stages[r.Source] {
+		if src != up && p.isAncestor(src, stage) {
+			return src, true
+		}
+	}
+	return -1, false
+}
+
 func (p *resolver) routeWarnings() {
 	if !p.checksRoutes() {
 		return
 	}
-	// Nodes inside the topology: those of every matched tenant, ready or not.
-	// W1–W3 describe the cTMS route configuration; TMS imports and forwards
-	// regardless of the orchestrator's readiness, and readiness is transient.
-	nodeStage := map[uint]int{}
+	idx := p.buildNodeIndex()
 	for _, i := range p.ord {
-		for _, id := range p.candidates[i] {
-			if n := p.env.Tenants[id].TmsNodeID; n != 0 {
-				nodeStage[n] = i
-			}
-		}
-	}
-	for _, i := range p.ord {
-		p.warnW1(i, nodeStage)
+		p.warnW1(i, idx)
 		if p.def.Stages[i].Upstream != "" {
-			p.warnW2(i, nodeStage)
+			p.warnW2(i, idx)
 			p.warnW3(i)
 		}
 	}
@@ -458,15 +517,13 @@ func (p *resolver) routeWarnings() {
 
 // warnW1: a member's node has routes to nodes outside the topology, where TRs
 // accumulate unseen.
-func (p *resolver) warnW1(stageIndex int, nodeStage map[uint]int) {
+func (p *resolver) warnW1(stageIndex int, idx *nodeIndex) {
 	var tenants, targets []string
 	for _, id := range p.remaining[stageIndex] {
+		node := p.env.Tenants[id].TmsNodeID
 		hit := false
 		for _, r := range p.env.Tms.Routes {
-			if r.Source != p.env.Tenants[id].TmsNodeID {
-				continue
-			}
-			if _, inside := nodeStage[r.Target]; !inside {
+			if r.Source == node && p.isW1Route(idx, r, stageIndex) {
 				hit = true
 				targets = append(targets, nodeName(p.env.Tms, r.Target))
 			}
@@ -482,8 +539,7 @@ func (p *resolver) warnW1(stageIndex int, nodeStage map[uint]int) {
 
 // warnW2: routes into the stage come from an ancestor stage other than its direct
 // upstream, so TRs arrive early and are held only by the orchestrator gate.
-func (p *resolver) warnW2(stageIndex int, nodeStage map[uint]int) {
-	up := p.stageByName[p.def.Stages[stageIndex].Upstream]
+func (p *resolver) warnW2(stageIndex int, idx *nodeIndex) {
 	var tenants, sources []string
 	for _, id := range p.remaining[stageIndex] {
 		node := p.env.Tenants[id].TmsNodeID
@@ -495,7 +551,7 @@ func (p *resolver) warnW2(stageIndex int, nodeStage map[uint]int) {
 			if r.Target != node {
 				continue
 			}
-			if src, ok := nodeStage[r.Source]; ok && src != up && p.isAncestor(src, stageIndex) {
+			if _, ok := p.w2AncestorStage(idx, r, stageIndex); ok {
 				hit = true
 				sources = append(sources, p.tenantOnNode(r.Source))
 			}

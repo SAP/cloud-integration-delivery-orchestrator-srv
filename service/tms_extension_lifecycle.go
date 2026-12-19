@@ -17,6 +17,7 @@ import (
 	"fmt"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 
 	"gorm.io/gorm"
@@ -31,6 +32,11 @@ var ErrTmsTransitionNotAllowed = errors.New("TMS transition not allowed")
 // manager is nil, cold-load failed, or GetNodes returned a network/auth error.
 // Handler maps this to 502, not 409.
 var ErrTmsDependencyUnavailable = errors.New("TMS dependency unavailable")
+
+// ErrTmsNodeAlreadyBound is returned when SelectTmsNode attempts to bind a cTMS
+// node that is already bound to another active CpiTenant. Each cTMS node targets
+// one CPI tenant destination (URL + credentials), so binding must be 1:1.
+var ErrTmsNodeAlreadyBound = errcode.NewConflict("TMS_NODE_ALREADY_BOUND", "TMS node is already bound to another tenant")
 
 // TmsEvent represents a trigger that causes a TmsExtensionState transition.
 type TmsEvent string
@@ -171,6 +177,18 @@ func (s *Service) SelectTmsNode(ctx context.Context, tenantID uint, nodeID uint,
 		if tenant.LifecycleState == lifecycle.TenantDraft {
 			return fmt.Errorf("SelectTmsNode: tenant %d is in draft state — complete CF Connection first", tenantID)
 		}
+		// Enforce 1:1 cTMS node <-> active CpiTenant binding. Because cfgNow is
+		// already locked FOR UPDATE above, concurrent SelectTmsNode calls are
+		// serialized here; ux_cpi_tenants_tms_node also enforces this at the DB layer.
+		var occupant db.CpiTenant
+		if err := tx.Select("id", "name").
+			Where("tms_source_node_id = ? AND id <> ?", nodeID, tenantID).
+			First(&occupant).Error; err == nil {
+			return fmt.Errorf("%w: node %q (#%d) is already bound to tenant %q (#%d)",
+				ErrTmsNodeAlreadyBound, nodeName, nodeID, occupant.Name, occupant.ID)
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("SelectTmsNode: check node binding: %w", err)
+		}
 		// transitionTmsWithTx re-locks the same row (no-op, already held).
 		if err := s.transitionTmsWithTx(tx, tenantID, TmsEventNodeSelected); err != nil {
 			return err
@@ -181,7 +199,13 @@ func (s *Service) SelectTmsNode(ctx context.Context, tenantID uint, nodeID uint,
 			"transport_management_dest_status": lifecycle.PrereqMissing,
 			"tms_blocking_reason":              lifecycle.TmsReasonNodeChanged,
 		}
-		return tx.Model(&db.CpiTenant{}).Where("id = ?", tenantID).Updates(updates).Error
+		if err := tx.Model(&db.CpiTenant{}).Where("id = ?", tenantID).Updates(updates).Error; err != nil {
+			if db.IsUniqueViolation(err) {
+				return fmt.Errorf("%w: node %q (#%d)", ErrTmsNodeAlreadyBound, nodeName, nodeID)
+			}
+			return err
+		}
+		return nil
 	})
 }
 

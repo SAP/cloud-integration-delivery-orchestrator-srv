@@ -105,6 +105,8 @@ func (h *Handler) SelectTmsNode(ctx *gin.Context) {
 			Fail(ctx, 404, "tenant not found")
 		case errors.Is(err, service.ErrTmsDependencyUnavailable):
 			Fail(ctx, 502, err.Error())
+		case errors.Is(err, service.ErrTmsNodeAlreadyBound):
+			FailErr(ctx, err)
 		default:
 			Fail(ctx, 409, err.Error())
 		}

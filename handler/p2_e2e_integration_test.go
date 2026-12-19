@@ -446,4 +446,16 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"topologyName":"topo-c"`) || !strings.Contains(w.Body.String(), "e2e-direct-only") {
 		t.Fatalf("Scenario 7: expected new DR to use topo-c, got %d %s", w.Code, w.Body.String())
 	}
+
+	// ── TMS Node 1:1 Uniqueness: selecting a node already bound to another active tenant returns 409 TMS_NODE_ALREADY_BOUND ──
+	w = e2eCall(r, "alice", "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/tms-extension/node", tDirect.ID), "application/json",
+		`{"nodeId":103,"nodeName":"N-PROD1"}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "TMS_NODE_ALREADY_BOUND") || !strings.Contains(w.Body.String(), "e2e-prod-01") {
+		t.Fatalf("expected 409 TMS_NODE_ALREADY_BOUND naming e2e-prod-01, got %d %s", w.Code, w.Body.String())
+	}
+	var directAfter db.CpiTenant
+	database.First(&directAfter, tDirect.ID)
+	if directAfter.TmsSourceNodeID != 0 || directAfter.TmsExtensionState != lifecycle.TmsNotStarted {
+		t.Fatalf("rejected SelectTmsNode mutated tDirect: nodeID=%d state=%s", directAfter.TmsSourceNodeID, directAfter.TmsExtensionState)
+	}
 }

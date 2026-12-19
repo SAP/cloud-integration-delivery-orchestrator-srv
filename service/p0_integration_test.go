@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1371,5 +1372,97 @@ func TestResetTmsExtension_InvalidatesCasClientOnSuccess(t *testing.T) {
 	}
 	if casMock.invalidated[0] != tenant.ID {
 		t.Errorf("Invalidate tenant ID = %d, want %d", casMock.invalidated[0], tenant.ID)
+	}
+}
+
+func TestSelectTmsNode_EnforcesOneToOneNodeBinding(t *testing.T) {
+	database := newTestDB(t)
+	if err := database.Create(&db.CentralTmsContext{TmsApiDestinationName: "CENTRAL_TMS", Generation: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	tA := db.CpiTenant{
+		Name:              "node-owner-a",
+		CfApiEndpoint:     "https://api.cf.example.com",
+		CfOrg:             "org-a",
+		LifecycleState:    lifecycle.TenantReady,
+		TmsExtensionState: lifecycle.TmsNotStarted,
+	}
+	tB := db.CpiTenant{
+		Name:              "node-owner-b",
+		CfApiEndpoint:     "https://api.cf.example.com",
+		CfOrg:             "org-b",
+		LifecycleState:    lifecycle.TenantReady,
+		TmsExtensionState: lifecycle.TmsNotStarted,
+	}
+	if err := database.Create(&tA).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Create(&tB).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	tmsMock := &mockTMSClient{
+		nodes: []db.TransportNode{
+			{ID: 501, Name: "N-501"},
+			{ID: 502, Name: "N-502"},
+		},
+	}
+	svc := &Service{
+		DB:     database,
+		TMS:    &mockTmsProvider{client: tmsMock, db: database},
+		Logger: zap.NewNop().Sugar(),
+	}
+
+	// 1. Tenant A binds node 501; re-selecting its own node 501 is allowed.
+	if err := svc.SelectTmsNode(context.Background(), tA.ID, 501, "N-501"); err != nil {
+		t.Fatalf("tenant A select 501: %v", err)
+	}
+	if err := svc.SelectTmsNode(context.Background(), tA.ID, 501, "N-501"); err != nil {
+		t.Fatalf("tenant A re-select own 501: %v", err)
+	}
+
+	// 2. Tenant B trying to bind node 501 is rejected with ErrTmsNodeAlreadyBound
+	//    naming tenant A, and tenant B remains completely unchanged.
+	err := svc.SelectTmsNode(context.Background(), tB.ID, 501, "N-501")
+	if !errors.Is(err, ErrTmsNodeAlreadyBound) || !strings.Contains(err.Error(), "node-owner-a") {
+		t.Fatalf("expected ErrTmsNodeAlreadyBound naming node-owner-a, got %v", err)
+	}
+	var reloadedB db.CpiTenant
+	database.First(&reloadedB, tB.ID)
+	if reloadedB.TmsSourceNodeID != 0 || reloadedB.TmsExtensionState != lifecycle.TmsNotStarted {
+		t.Fatalf("rejected SelectTmsNode mutated tenant B: nodeID=%d state=%s", reloadedB.TmsSourceNodeID, reloadedB.TmsExtensionState)
+	}
+
+	// 3. DB partial unique index also rejects direct duplicate active binding,
+	//    while allowing multiple unbound (tms_source_node_id = 0) active tenants.
+	if err := database.Model(&db.CpiTenant{}).Where("id = ?", tB.ID).Update("tms_source_node_id", 501).Error; err == nil {
+		t.Fatalf("expected DB unique index ux_cpi_tenants_tms_node to reject duplicate active node 501")
+	}
+
+	// 4. Tenant A switches to 502 -> node 501 is freed and tenant B can bind it.
+	if err := svc.SelectTmsNode(context.Background(), tA.ID, 502, "N-502"); err != nil {
+		t.Fatalf("tenant A switch to 502: %v", err)
+	}
+	if err := svc.SelectTmsNode(context.Background(), tB.ID, 501, "N-501"); err != nil {
+		t.Fatalf("tenant B bind freed 501: %v", err)
+	}
+
+	// 5. Soft-deleting tenant B frees node 501 for a recreated tenant C.
+	if err := database.Delete(&db.CpiTenant{}, tB.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	tC := db.CpiTenant{
+		Name:              "node-owner-c",
+		CfApiEndpoint:     "https://api.cf.example.com",
+		CfOrg:             "org-c",
+		LifecycleState:    lifecycle.TenantReady,
+		TmsExtensionState: lifecycle.TmsNotStarted,
+	}
+	if err := database.Create(&tC).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SelectTmsNode(context.Background(), tC.ID, 501, "N-501"); err != nil {
+		t.Fatalf("tenant C bind 501 after tenant B soft-delete: %v", err)
 	}
 }

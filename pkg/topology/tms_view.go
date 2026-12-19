@@ -2,6 +2,7 @@ package topology
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 )
@@ -96,28 +97,12 @@ func BuildTmsView(def Definition, env Env) TmsView {
 		}
 	}
 
-	// Nodes belonging to matched candidates (identical to routeWarnings).
-	nodeStage := make(map[uint]int)
-	for _, i := range p.ord {
-		for _, id := range p.candidates[i] {
-			if n := env.Tenants[id].TmsNodeID; n != 0 {
-				nodeStage[n] = i
-			}
+	idx := p.buildNodeIndex()
+	stageName := func(i int) string {
+		if i < 0 {
+			return ""
 		}
-	}
-
-	// Nodes belonging to remaining (ready + reachable) members per stage.
-	remainingStageNodes := make(map[int]map[uint]bool, len(p.ord))
-	readyNode := make(map[uint]bool)
-	for _, i := range p.ord {
-		set := make(map[uint]bool, len(p.remaining[i]))
-		for _, id := range p.remaining[i] {
-			if n := env.Tenants[id].TmsNodeID; n != 0 {
-				set[n] = true
-				readyNode[n] = true
-			}
-		}
-		remainingStageNodes[i] = set
+		return def.Stages[i].Name
 	}
 
 	// 1. Nodes (sorted by NodeID).
@@ -137,51 +122,37 @@ func BuildTmsView(def Definition, env Env) TmsView {
 			NodeID:   id,
 			NodeName: env.Tms.Nodes[id],
 			Tenants:  ts,
-			Ready:    readyNode[id],
 		}
-		if stIdx, ok := nodeStage[id]; ok {
+		for _, i := range p.ord {
+			if idx.remaining[i][id] {
+				vn.Ready = true
+			}
+		}
+		if stages := idx.stages[id]; len(stages) > 0 {
 			vn.InTopology = true
-			vn.Stage = def.Stages[stIdx].Name
+			names := make([]string, 0, len(stages))
+			for _, i := range stages {
+				names = append(names, def.Stages[i].Name)
+			}
+			vn.Stage = strings.Join(names, ", ")
 		}
 		nodes = append(nodes, vn)
 	}
 
-	// 2. Routes (classified and sorted by sourceNodeId, targetNodeId).
+	// 2. Routes (classified using the resolver's shared per-rule predicates in
+	// display precedence SUPPORT > W1 > W2 > OTHER, sorted by sourceNodeId, targetNodeId).
 	routes := make([]TmsViewRoute, 0, len(env.Tms.Routes))
 	for _, r := range env.Tms.Routes {
-		srcStage, srcInside := nodeStage[r.Source]
-		dstStage, dstInside := nodeStage[r.Target]
-
-		vr := TmsViewRoute{
+		kind, from, to := classifyRouteForView(p, idx, r)
+		routes = append(routes, TmsViewRoute{
 			SourceNodeID:   r.Source,
 			SourceNodeName: nodeName(env.Tms, r.Source),
 			TargetNodeID:   r.Target,
 			TargetNodeName: nodeName(env.Tms, r.Target),
-			Kind:           TmsRouteOther,
-		}
-		if srcInside {
-			vr.FromStage = def.Stages[srcStage].Name
-		}
-		if dstInside {
-			vr.ToStage = def.Stages[dstStage].Name
-		}
-
-		switch {
-		case srcInside && dstInside &&
-			def.Stages[dstStage].Upstream == def.Stages[srcStage].Name &&
-			remainingStageNodes[srcStage][r.Source] &&
-			remainingStageNodes[dstStage][r.Target]:
-			vr.Kind = TmsRouteSupport
-		case srcInside && !dstInside && remainingStageNodes[srcStage][r.Source]:
-			vr.Kind = TmsRouteW1
-		case srcInside && dstInside &&
-			def.Stages[dstStage].Upstream != "" &&
-			srcStage != p.stageByName[def.Stages[dstStage].Upstream] &&
-			p.isAncestor(srcStage, dstStage) &&
-			remainingStageNodes[dstStage][r.Target]:
-			vr.Kind = TmsRouteW2
-		}
-		routes = append(routes, vr)
+			Kind:           kind,
+			FromStage:      stageName(from),
+			ToStage:        stageName(to),
+		})
 	}
 	sort.Slice(routes, func(i, j int) bool {
 		if routes[i].SourceNodeID != routes[j].SourceNodeID {
@@ -240,4 +211,33 @@ func BuildTmsView(def Definition, env Env) TmsView {
 		MissingRoutes: missing,
 		Warnings:      warnings,
 	}
+}
+
+// classifyRouteForView picks one display category per cTMS route by composing
+// the resolver's independent rule predicates in visual precedence:
+// SUPPORT > W1 > W2 > OTHER.
+func classifyRouteForView(p *resolver, idx *nodeIndex, r Route) (kind TmsRouteKind, from, to int) {
+	from, to = -1, -1
+	if s := idx.stages[r.Source]; len(s) > 0 {
+		from = s[0]
+	}
+	if s := idx.stages[r.Target]; len(s) > 0 {
+		to = s[0]
+	}
+	for _, d := range p.ord {
+		if p.routeSupportsEdge(idx, r, d) {
+			return TmsRouteSupport, p.stageByName[p.def.Stages[d].Upstream], d
+		}
+	}
+	for _, s := range p.ord {
+		if p.isW1Route(idx, r, s) {
+			return TmsRouteW1, s, -1
+		}
+	}
+	for _, d := range p.ord {
+		if src, ok := p.w2AncestorStage(idx, r, d); ok {
+			return TmsRouteW2, src, d
+		}
+	}
+	return TmsRouteOther, from, to
 }

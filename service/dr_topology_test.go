@@ -276,12 +276,16 @@ func TestBatchImportTenantOps_MatchesByTenantID(t *testing.T) {
 	source := seedTenant(t, tc, "imp-id-src")
 	targetA := seedTenant(t, tc, "imp-id-tgt-a")
 	targetB := seedTenant(t, tc, "imp-id-tgt-b")
-	// Deliberately assign the SAME TMS node ID to both targets to prove
-	// BatchImportTenantOps compares op.TenantID == targetTenantID, not TmsSourceNodeID.
+	// Assign valid distinct TMS node IDs; BatchImportTenantOps must match ops
+	// by op.TenantID == targetTenantID, not TmsSourceNodeID.
 	targetA.TmsSourceNodeID = 777
-	targetB.TmsSourceNodeID = 777
-	testDB.Save(&targetA)
-	testDB.Save(&targetB)
+	targetB.TmsSourceNodeID = 778
+	if err := testDB.Save(&targetA).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.Save(&targetB).Error; err != nil {
+		t.Fatal(err)
+	}
 
 	rule := seedRule(t, tc, "imp-id-rule", source, []db.CpiTenant{source, targetA, targetB}, true)
 	now := time.Now()
