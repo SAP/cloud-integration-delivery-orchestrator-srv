@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
@@ -63,7 +64,10 @@ func TestBuildTmsView_ClassifiesRoutesAndMatchesResolveReachability(t *testing.T
 	}
 
 	res := Resolve(def, env, Origin{TopologyID: 1, TopologyName: def.Name, Revision: 1})
-	view := BuildTmsView(def, env)
+	view, err := BuildTmsView(def, env)
+	if err != nil {
+		t.Fatalf("BuildTmsView: %v", err)
+	}
 	assertViewMatchesWarnings(t, res, view)
 
 	if !view.Available {
@@ -202,7 +206,10 @@ func TestBuildTmsView_SharedNodeMatchesResolveWarnings(t *testing.T) {
 	}
 
 	res := Resolve(def, e, Origin{})
-	view := BuildTmsView(def, e)
+	view, err := BuildTmsView(def, e)
+	if err != nil {
+		t.Fatalf("BuildTmsView: %v", err)
+	}
 
 	kinds := map[[2]uint]TmsViewRoute{}
 	for _, r := range view.Routes {
@@ -243,7 +250,10 @@ func TestBuildTmsView_SharedNodeW2(t *testing.T) {
 	}
 
 	res := Resolve(def, e, Origin{})
-	view := BuildTmsView(def, e)
+	view, err := BuildTmsView(def, e)
+	if err != nil {
+		t.Fatalf("BuildTmsView: %v", err)
+	}
 
 	for _, r := range view.Routes {
 		if r.SourceNodeID == 10 && r.TargetNodeID == 30 && (r.Kind != TmsRouteW2 || r.FromStage != "hotfix" || r.ToStage != "prod") {
@@ -278,7 +288,10 @@ func TestResolve_SharedNodeW2NotSwallowedBySupportOrSiblingStage(t *testing.T) {
 		if !routeWarningStages(res)[WarnW2]["prod"] {
 			t.Fatalf("expected W2 warning on prod even when 10->30 also supports ctest->prod; warnings=%+v", res.Resolved.Report.Warnings)
 		}
-		view := BuildTmsView(def, e)
+		view, err := BuildTmsView(def, e)
+		if err != nil {
+			t.Fatalf("BuildTmsView: %v", err)
+		}
 		for _, r := range view.Routes {
 			if r.SourceNodeID == 10 && r.TargetNodeID == 30 && r.Kind != TmsRouteSupport {
 				t.Errorf("view primary kind for 10->30 = %s, want SUPPORT", r.Kind)
@@ -316,11 +329,72 @@ func TestBuildTmsView_UnavailableWhenTmsNil(t *testing.T) {
 		TransportMode: db.TransportModeTMS,
 		Stages:        []Stage{{Name: "src", Members: db.TopologyMembers{Tenants: []string{"s"}}}},
 	}
-	view := BuildTmsView(def, Env{
+	view, err := BuildTmsView(def, Env{
 		TmsUnavailable:       "CENTRAL_TMS_NOT_CONFIGURED",
 		TmsUnavailableDetail: "no context",
 	})
-	if view.Available || view.UnavailableReason != "CENTRAL_TMS_NOT_CONFIGURED" {
-		t.Fatalf("expected unavailable view, got %+v", view)
+	if err != nil || view.Available || view.UnavailableReason != "CENTRAL_TMS_NOT_CONFIGURED" {
+		t.Fatalf("expected unavailable view without error, got %+v err=%v", view, err)
 	}
+}
+
+func TestBuildTmsView_FiltersNonRouteWarnings_InvalidDef_AndFanout(t *testing.T) {
+	t.Run("non-TMS and invalid definitions return errors", func(t *testing.T) {
+		if _, err := BuildTmsView(Definition{Name: "d", TransportMode: db.TransportModeDirect}, Env{}); !errors.Is(err, ErrNotTMSTopology) {
+			t.Fatalf("expected ErrNotTMSTopology, got %v", err)
+		}
+		if _, err := BuildTmsView(Definition{Name: "", TransportMode: db.TransportModeTMS}, Env{}); !errors.Is(err, ErrInvalidTopology) {
+			t.Fatalf("expected ErrInvalidTopology, got %v", err)
+		}
+	})
+
+	t.Run("omits SELECTOR_NO_MATCH from warnings, classifies sibling route as OTHER, and fan-out W2", func(t *testing.T) {
+		def := Definition{
+			Name:          "fanout-filter",
+			TransportMode: db.TransportModeTMS,
+			Stages: []Stage{
+				{Name: "src", Members: db.TopologyMembers{Tenants: []string{"s"}}},
+				{Name: "mid", Upstream: "src", Members: db.TopologyMembers{Tenants: []string{"m"}}},
+				{
+					Name:     "eu",
+					Upstream: "mid",
+					Members:  db.TopologyMembers{Tenants: []string{"p-eu"}, Selector: map[string]string{"unused": "nope"}},
+				},
+				{Name: "us", Upstream: "mid", Members: db.TopologyMembers{Tenants: []string{"p-us"}}},
+			},
+		}
+		e := env(tenant(1, "s", 10, nil), tenant(2, "m", 20, nil), tenant(3, "p-eu", 30, nil), tenant(4, "p-us", 31, nil))
+		e.Tms = &TmsGraph{
+			Nodes: map[uint]string{10: "N-S", 20: "N-M", 30: "N-EU", 31: "N-US"},
+			Routes: []Route{
+				{Source: 10, Target: 20}, // SUPPORT
+				{Source: 20, Target: 30}, // SUPPORT
+				{Source: 20, Target: 31}, // SUPPORT
+				{Source: 30, Target: 31}, // OTHER (sibling eu -> us)
+				{Source: 10, Target: 31}, // W2 (fan-out ancestor src -> us)
+			},
+		}
+		view, err := BuildTmsView(def, e)
+		if err != nil {
+			t.Fatalf("BuildTmsView: %v", err)
+		}
+		kinds := map[[2]uint]TmsRouteKind{}
+		for _, r := range view.Routes {
+			kinds[[2]uint{r.SourceNodeID, r.TargetNodeID}] = r.Kind
+		}
+		if kinds[[2]uint{30, 31}] != TmsRouteOther {
+			t.Errorf("sibling route 30->31 = %s, want OTHER", kinds[[2]uint{30, 31}])
+		}
+		if kinds[[2]uint{10, 31}] != TmsRouteW2 {
+			t.Errorf("fan-out bypass 10->31 = %s, want W2", kinds[[2]uint{10, 31}])
+		}
+		for _, w := range view.Warnings {
+			if w.Code == WarnSelectorNoMatch {
+				t.Errorf("SELECTOR_NO_MATCH must not appear in TmsView.Warnings: %+v", view.Warnings)
+			}
+		}
+		if !hasCode(view.Warnings, WarnW2) {
+			t.Errorf("expected WarnW2 in TmsView.Warnings, got %+v", view.Warnings)
+		}
+	})
 }

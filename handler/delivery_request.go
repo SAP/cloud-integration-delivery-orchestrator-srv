@@ -61,7 +61,6 @@ func (h *Handler) CreateDr(c *gin.Context) {
 		JiraLink:         req.JiraLink,
 		SourceTenantID:   sourceTenantID,
 		DeliveryRuleID:   rule.ID,
-		DeliveryRule:     rule,
 		ResolvedTopology: resolved,
 		AggregateStatus:  lifecycle.AggPending,
 		CreatedBy:        user,
@@ -72,6 +71,7 @@ func (h *Handler) CreateDr(c *gin.Context) {
 		Fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
+	dr.DeliveryRule = rule
 	OK(c, dr)
 }
 

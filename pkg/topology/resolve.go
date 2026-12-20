@@ -82,95 +82,88 @@ type Resolution struct {
 	Membership map[uint][]string `json:"-"`
 }
 
-type stageMembers struct {
-	Name     string
-	Upstream string
-	Members  []ResolvedMember
-}
-
-// evaluateEnv runs the shared parent-first environmental check (R3, tenant
-// existence, readiness, TMS R1/R2) across an ordered stage tree. Both Resolve
-// (on candidate members) and Verify (on a stored ResolvedTopology) delegate to
-// this single implementation so reachability and readiness rules stay unified.
-func evaluateEnv(mode db.TransportMode, stages []stageMembers, env Env) (
-	passed map[string][]TenantInfo,
-	excluded []Exclusion,
-	tmsUnreadable *Issue,
-) {
-	if mode == db.TransportModeTMS && env.Tms == nil {
-		iss := Issue{Code: RejectTmsUnreadable, Message: tmsUnreadableMessage(env)}
-		tmsUnreadable = &iss
-	}
-	checkRoutes := mode == db.TransportModeTMS && env.Tms != nil
-	passed = make(map[string][]TenantInfo, len(stages))
-
-	for _, st := range stages {
-		var upstream []TenantInfo
-		if st.Upstream != "" {
-			upstream = passed[st.Upstream]
-		}
-		for _, m := range st.Members {
-			t, ok := env.Tenants[m.TenantID]
-			if !ok {
-				excluded = append(excluded, Exclusion{
-					Stage:    st.Name,
-					TenantID: m.TenantID,
-					Tenant:   m.Tenant,
-					Cause:    CauseNotFound,
-					Detail:   fmt.Sprintf("tenant %q (#%d) no longer exists", m.Tenant, m.TenantID),
-				})
-				continue
-			}
-			if detail, ok := readiness(t, mode); !ok {
-				excluded = append(excluded, Exclusion{
-					Stage:    st.Name,
-					TenantID: t.ID,
-					Tenant:   t.Name,
-					Cause:    CauseNotReady,
-					Detail:   detail,
-				})
-				continue
-			}
-			if checkRoutes {
-				if detail, ok := tmsReachable(t, st.Upstream != "", upstream, env.Tms); !ok {
-					excluded = append(excluded, Exclusion{
-						Stage:    st.Name,
-						TenantID: t.ID,
-						Tenant:   t.Name,
-						Cause:    CauseUnreachable,
-						Detail:   detail,
-					})
-					continue
-				}
-			}
-			passed[st.Name] = append(passed[st.Name], t)
+// checkMember validates one member against the current environment: existence,
+// mode-specific readiness, and (when TMS mode has a readable cTMS graph) R1/R2
+// reachability from upstream. Both Resolve (filtering candidates with cascading
+// upstream survivors) and Verify (auditing a stored ResolvedTopology against
+// its stored upstream members) share this single check (RFC 032 P2 Decision 9).
+func checkMember(
+	m ResolvedMember,
+	stage string,
+	mode db.TransportMode,
+	needUpstream bool,
+	upstream []TenantInfo,
+	env Env,
+) (TenantInfo, *Exclusion) {
+	t, ok := env.Tenants[m.TenantID]
+	if !ok {
+		return TenantInfo{}, &Exclusion{
+			Stage:    stage,
+			TenantID: m.TenantID,
+			Tenant:   m.Tenant,
+			Cause:    CauseNotFound,
+			Detail:   fmt.Sprintf("tenant %q (#%d) no longer exists", m.Tenant, m.TenantID),
 		}
 	}
-	return passed, excluded, tmsUnreadable
+	if detail, ok := readiness(t, mode); !ok {
+		return TenantInfo{}, &Exclusion{
+			Stage:    stage,
+			TenantID: t.ID,
+			Tenant:   t.Name,
+			Cause:    CauseNotReady,
+			Detail:   detail,
+		}
+	}
+	if mode == db.TransportModeTMS && env.Tms != nil {
+		if detail, ok := tmsReachable(t, needUpstream, upstream, env.Tms); !ok {
+			return TenantInfo{}, &Exclusion{
+				Stage:    stage,
+				TenantID: t.ID,
+				Tenant:   t.Name,
+				Cause:    CauseUnreachable,
+				Detail:   detail,
+			}
+		}
+	}
+	return t, nil
 }
 
 // Verify verifies a stored ResolvedTopology against the current environment
 // without re-resolving selectors or membership (RFC 032 03 §8.7, P2 Decisions 6 & 9).
+// R2 reachability is checked against the stage's stored upstream members (that
+// currently exist in env) so an upstream readiness failure does not cascade
+// misleading "missing route" errors onto downstream members.
 func Verify(resolved *ResolvedTopology, env Env) []Issue {
 	if resolved == nil {
 		return nil
 	}
-	stages := make([]stageMembers, 0, len(resolved.Stages))
+	issues := make([]Issue, 0)
+	if resolved.TransportMode == db.TransportModeTMS && env.Tms == nil {
+		issues = append(issues, Issue{Code: RejectTmsUnreadable, Message: tmsUnreadableMessage(env)})
+	}
+	declared := make(map[string][]TenantInfo, len(resolved.Stages))
 	for _, st := range resolved.Stages {
-		stages = append(stages, stageMembers{Name: st.Name, Upstream: st.Upstream, Members: st.Members})
+		for _, m := range st.Members {
+			if t, ok := env.Tenants[m.TenantID]; ok {
+				declared[st.Name] = append(declared[st.Name], t)
+			}
+		}
 	}
-	_, excluded, tmsUnreadable := evaluateEnv(resolved.TransportMode, stages, env)
-	if tmsUnreadable != nil {
-		return []Issue{*tmsUnreadable}
-	}
-	issues := make([]Issue, 0, len(excluded))
-	for _, ex := range excluded {
-		issues = append(issues, Issue{
-			Code:    IssueCode(ex.Cause),
-			Stage:   ex.Stage,
-			Tenants: []string{ex.Tenant},
-			Message: ex.Detail,
-		})
+	for _, st := range resolved.Stages {
+		var upstream []TenantInfo
+		if st.Upstream != "" {
+			upstream = declared[st.Upstream]
+		}
+		for _, m := range st.Members {
+			if _, ex := checkMember(m, st.Name, resolved.TransportMode, st.Upstream != "", upstream, env); ex != nil {
+				issues = append(issues, Issue{
+					Code:    IssueCode(ex.Cause),
+					Stage:   ex.Stage,
+					Tenants: []string{ex.Tenant},
+					Message: ex.Detail,
+				})
+			}
+		}
 	}
 	return issues
 }
@@ -345,22 +338,27 @@ func (p *resolver) stageCandidates(s Stage) []uint {
 // ── 2. readiness and reachability ────────────────────────────────────────────
 
 func (p *resolver) filterReadyAndReachable() {
-	stages := make([]stageMembers, 0, len(p.ord))
+	if p.def.TransportMode == db.TransportModeTMS && p.env.Tms == nil {
+		p.reject(RejectTmsUnreadable, "", tmsUnreadableMessage(p.env))
+	}
+	// Visit stages parents-first so only surviving upstream members (remaining)
+	// serve as R2 route sources for downstream stages (P1 Decision 7).
 	for _, i := range p.ord {
 		s := p.def.Stages[i]
-		members := make([]ResolvedMember, 0, len(p.candidates[i]))
-		for _, id := range p.candidates[i] {
-			members = append(members, ResolvedMember{TenantID: id, Tenant: p.name(id)})
+		var upstream []TenantInfo
+		if s.Upstream != "" {
+			upIdx := p.stageByName[s.Upstream]
+			for _, uid := range p.remaining[upIdx] {
+				upstream = append(upstream, p.env.Tenants[uid])
+			}
 		}
-		stages = append(stages, stageMembers{Name: s.Name, Upstream: s.Upstream, Members: members})
-	}
-	passed, excluded, tmsUnreadable := evaluateEnv(p.def.TransportMode, stages, p.env)
-	if tmsUnreadable != nil {
-		p.out.Rejections = append(p.out.Rejections, *tmsUnreadable)
-	}
-	p.out.Resolved.Report.Excluded = append(p.out.Resolved.Report.Excluded, excluded...)
-	for _, i := range p.ord {
-		for _, t := range passed[p.def.Stages[i].Name] {
+		for _, id := range p.candidates[i] {
+			m := ResolvedMember{TenantID: id, Tenant: p.name(id)}
+			t, ex := checkMember(m, s.Name, p.def.TransportMode, s.Upstream != "", upstream, p.env)
+			if ex != nil {
+				p.out.Resolved.Report.Excluded = append(p.out.Resolved.Report.Excluded, *ex)
+				continue
+			}
 			p.remaining[i] = append(p.remaining[i], t.ID)
 		}
 	}

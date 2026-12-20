@@ -1,10 +1,18 @@
 package topology
 
 import (
+	"errors"
 	"sort"
 	"strings"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+)
+
+var (
+	// ErrNotTMSTopology is returned by BuildTmsView when def is not a TMS-mode topology.
+	ErrNotTMSTopology = errors.New("TMS view is only available for TMS-mode topologies")
+	// ErrInvalidTopology is returned by BuildTmsView when def fails structural validation.
+	ErrInvalidTopology = errors.New("topology definition is invalid")
 )
 
 // TmsRouteKind classifies each Central TMS route relative to a TMS-mode
@@ -68,20 +76,26 @@ type TmsView struct {
 
 // BuildTmsView classifies Central TMS nodes and routes against def using the
 // exact same candidate, readiness, R1/R2, and W1–W3 logic as Resolve.
-func BuildTmsView(def Definition, env Env) TmsView {
-	empty := TmsView{
-		Nodes:         []TmsViewNode{},
-		Routes:        []TmsViewRoute{},
-		MissingRoutes: []TmsViewMissingRoute{},
-		Warnings:      []Issue{},
+//
+// Invalid caller inputs (non-TMS mode or structurally invalid definition)
+// return an error; runtime cTMS unavailability returns (TmsView{Available: false, ...}, nil).
+func BuildTmsView(def Definition, env Env) (TmsView, error) {
+	if def.TransportMode != db.TransportModeTMS {
+		return TmsView{}, ErrNotTMSTopology
 	}
-	if def.TransportMode != db.TransportModeTMS || len(Validate(def)) > 0 {
-		return empty
+	if len(Validate(def)) > 0 {
+		return TmsView{}, ErrInvalidTopology
 	}
 	if env.Tms == nil {
-		empty.UnavailableReason = env.TmsUnavailable
-		empty.UnavailableDetail = env.TmsUnavailableDetail
-		return empty
+		return TmsView{
+			Available:         false,
+			UnavailableReason: env.TmsUnavailable,
+			UnavailableDetail: env.TmsUnavailableDetail,
+			Nodes:             []TmsViewNode{},
+			Routes:            []TmsViewRoute{},
+			MissingRoutes:     []TmsViewMissingRoute{},
+			Warnings:          []Issue{},
+		}, nil
 	}
 
 	p := newResolver(def, env, Origin{})
@@ -199,9 +213,13 @@ func BuildTmsView(def Definition, env Env) TmsView {
 		})
 	}
 
-	warnings := p.out.Resolved.Report.Warnings
-	if warnings == nil {
-		warnings = []Issue{}
+	// Keep only cTMS route warnings (W1–W3); omit unrelated resolution warnings
+	// such as SELECTOR_NO_MATCH.
+	warnings := make([]Issue, 0)
+	for _, w := range p.out.Resolved.Report.Warnings {
+		if w.Code == WarnW1 || w.Code == WarnW2 || w.Code == WarnW3 {
+			warnings = append(warnings, w)
+		}
 	}
 
 	return TmsView{
@@ -210,7 +228,7 @@ func BuildTmsView(def Definition, env Env) TmsView {
 		Routes:        routes,
 		MissingRoutes: missing,
 		Warnings:      warnings,
-	}
+	}, nil
 }
 
 // classifyRouteForView picks one display category per cTMS route by composing

@@ -50,7 +50,7 @@ type TopologyPreview struct {
 	// after a successful apply. Zero means the target could not be computed.
 	Revision            int              `json:"revision,omitempty"`
 	Changed             bool             `json:"changed"`             // definition differs from the current revision
-	ReferencedRuleCount int              `json:"referencedRuleCount"` // active rules referencing this topology (05 §3)
+	ReferencedRuleCount int              `json:"referencedRuleCount"` // non-deleted rules referencing this topology (05 §3)
 	Warnings            []topology.Issue `json:"warnings"` // decode warnings; resolution warnings are in resolvedTopology.report
 	topology.Resolution
 	Changes []topology.TopologyChange `json:"changes"`
@@ -130,8 +130,8 @@ func (s *Service) CentralTmsUnavailableReason(ctx context.Context) string {
 // ── read ────────────────────────────────────────────────────────────────────
 
 // CurrentTopology pairs an active topology row with its current immutable
-// revision and (when populated by read endpoints) the names of active delivery
-// rules referencing it.
+// revision and (when populated by read endpoints) the names of non-deleted
+// delivery rules referencing it.
 type CurrentTopology struct {
 	Topology          db.DeliveryTopology
 	Revision          db.DeliveryTopologyRevision
@@ -269,7 +269,7 @@ func (s *Service) GetTopologyTmsView(ctx context.Context, id uint) (topology.Tms
 	if err != nil {
 		return topology.TmsView{}, err
 	}
-	return topology.BuildTmsView(def, env), nil
+	return topology.BuildTmsView(def, env)
 }
 
 func (s *Service) ListTopologyRevisions(ctx context.Context, id uint) ([]db.DeliveryTopologyRevision, error) {
@@ -304,8 +304,8 @@ func (s *Service) GetTopologyRevisionDocument(ctx context.Context, id uint, revi
 }
 
 // DeleteTopology records the deleting actor and soft-deletes the topology in
-// one transaction. Deletion is rejected with ErrTopologyInUse when any active
-// DeliveryRule references the topology (RFC 032 05 §4, P2 Decision 9).
+// one transaction. Deletion is rejected with ErrTopologyInUse when any
+// non-deleted DeliveryRule references the topology (RFC 032 05 §4, P2 Decision 9).
 // The conditional audit update also keeps a repeated delete from overwriting
 // the original deleting actor.
 func (s *Service) DeleteTopology(ctx context.Context, id uint, user string) error {

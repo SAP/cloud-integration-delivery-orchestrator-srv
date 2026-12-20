@@ -1073,6 +1073,99 @@ func TestVerify(t *testing.T) {
 			t.Fatalf("expected NOT_FOUND, got %+v", issues)
 		}
 	})
+
+	t.Run("same-name tenant recreated with new ID reports NOT_FOUND", func(t *testing.T) {
+		env := chainEnv()
+		recreated := env.Tenants[3]
+		delete(env.Tenants, 3)
+		recreated.ID = 300
+		env.Tenants[300] = recreated
+		issues := Verify(plan, env)
+		if !hasCode(issues, IssueCode(CauseNotFound)) {
+			t.Fatalf("expected NOT_FOUND when member ID was recreated, got %+v", issues)
+		}
+	})
+
+	t.Run("source stage not onboarded and TmsNodeID==0", func(t *testing.T) {
+		e1 := chainEnv()
+		src := e1.Tenants[1]
+		src.Onboarded = false
+		src.LifecycleState = "configured"
+		e1.Tenants[1] = src
+		if issues := Verify(plan, e1); !hasCode(issues, IssueCode(CauseNotReady)) {
+			t.Fatalf("expected NOT_READY on source, got %+v", issues)
+		}
+
+		e2 := chainEnv()
+		t3 := e2.Tenants[3]
+		t3.TmsNodeID = 0
+		e2.Tenants[3] = t3
+		if issues := Verify(plan, e2); !hasCode(issues, IssueCode(CauseUnreachable)) {
+			t.Fatalf("expected UNREACHABLE for TmsNodeID==0, got %+v", issues)
+		}
+	})
+
+	t.Run("L1: upstream member NOT_READY does not cascade false missing-route to downstream", func(t *testing.T) {
+		// Upstream ctest has m1 (node 20) and m2 (node 21). Only m1->e1 (20->30) exists.
+		// When m1 becomes NOT_READY, Verify must report NOT_READY on m1 only, NOT a
+		// false "e1 missing route from m2".
+		def := Definition{
+			Name:          "verify-no-cascade",
+			TransportMode: db.TransportModeTMS,
+			Stages: []Stage{
+				{Name: "src", Members: db.TopologyMembers{Tenants: []string{"s"}}},
+				{Name: "ctest", Upstream: "src", Members: db.TopologyMembers{Tenants: []string{"m1", "m2"}}},
+				{Name: "prod", Upstream: "ctest", Members: db.TopologyMembers{Tenants: []string{"e1"}}},
+			},
+		}
+		e := env(tenant(1, "s", 10, nil), tenant(2, "m1", 20, nil), tenant(3, "m2", 21, nil), tenant(4, "e1", 30, nil))
+		e.Tms = &TmsGraph{
+			Nodes:  map[uint]string{10: "N-S", 20: "N-M1", 21: "N-M2", 30: "N-E1"},
+			Routes: []Route{{Source: 10, Target: 20}, {Source: 10, Target: 21}, {Source: 20, Target: 30}},
+		}
+		resolved := Resolve(def, e, Origin{TopologyID: 1, TopologyName: def.Name, Revision: 1}).Resolved
+		if issues := Verify(resolved, e); len(issues) != 0 {
+			t.Fatalf("Verify(Resolve(...)) invariant violated: %+v", issues)
+		}
+
+		// m1 becomes not ready while route 20->30 still exists.
+		m1 := e.Tenants[2]
+		m1.TmsReady, m1.TmsExtensionState = false, "not_started"
+		e.Tenants[2] = m1
+
+		issues := Verify(resolved, e)
+		if len(issues) != 1 || issues[0].Code != IssueCode(CauseNotReady) || issues[0].Stage != "ctest" {
+			t.Fatalf("expected only NOT_READY on ctest (no false R2 cascade on prod), got %+v", issues)
+		}
+	})
+
+	t.Run("L2: R3 cTMS unreadable preserves NOT_READY and NOT_FOUND issues", func(t *testing.T) {
+		e := chainEnv()
+		e.Tms = nil
+		e.TmsUnavailable = "TMS_READ_FAILED"
+		delete(e.Tenants, 3)
+		issues := Verify(plan, e)
+		if !hasCode(issues, RejectTmsUnreadable) || !hasCode(issues, IssueCode(CauseNotFound)) {
+			t.Fatalf("expected both TMS_UNREADABLE and NOT_FOUND, got %+v", issues)
+		}
+	})
+
+	t.Run("DIRECT mode Verify ignores cTMS and checks onboarding", func(t *testing.T) {
+		directDef := chainDef(db.TransportModeDirect)
+		e := chainEnv()
+		e.Tms = nil
+		directPlan := Resolve(directDef, e, Origin{TopologyID: 2, TopologyName: "direct", Revision: 1}).Resolved
+		if issues := Verify(directPlan, e); len(issues) != 0 {
+			t.Fatalf("DIRECT Verify(Resolve) should have no issues without cTMS, got %+v", issues)
+		}
+		t3 := e.Tenants[3]
+		t3.Onboarded = false
+		t3.LifecycleState = "draft"
+		e.Tenants[3] = t3
+		if issues := Verify(directPlan, e); !hasCode(issues, IssueCode(CauseNotReady)) {
+			t.Fatalf("DIRECT Verify should report NOT_READY when un-onboarded, got %+v", issues)
+		}
+	})
 }
 
 func TestHashSensitiveToMembersAndN(t *testing.T) {
