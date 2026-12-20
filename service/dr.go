@@ -285,8 +285,12 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 	sourceTenant := dr.SourceTenant
 
 	// Validate and run network checks outside the DB transaction (P2 Decision 6).
+	type preparedOp struct {
+		op    db.ArtifactTenantOperation
+		oldTR string
+	}
 	errOps := make(map[uint]error)
-	prepared := make([]db.ArtifactTenantOperation, 0, len(updateItems))
+	prepared := make([]preparedOp, 0, len(updateItems))
 	for _, item := range updateItems {
 		var existingOp db.ArtifactTenantOperation
 		if err := s.DB.First(&existingOp, item.ID).Error; err != nil {
@@ -301,7 +305,8 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 			errOps[item.ID] = fmt.Errorf("cannot update artifact tenant operation %d in state %s. Can only update pending operations", item.ID, existingOp.RequestState)
 			continue
 		}
-		if existingOp.TransportRequestNumber != item.TransportRequestNumber {
+		oldTR := existingOp.TransportRequestNumber
+		if oldTR != item.TransportRequestNumber {
 			// Only validate TR when the new value is non-empty (empty→non-empty or non-empty→different non-empty).
 			// Skip when new TR is empty (allows clearing TR or keeping it empty for auto-created ops).
 			if item.TransportRequestNumber != "" {
@@ -310,7 +315,7 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 				checkOp.TransportRequestNumber = item.TransportRequestNumber
 				if _, err := s.TrExist(context.Background(), &checkOp, &sourceTenant); err != nil {
 					errOps[item.ID] = fmt.Errorf("transport request check failed for artifact %s, new %s, old: %s: %s",
-						existingOp.ArtifactTechID, item.TransportRequestNumber, existingOp.TransportRequestNumber, err)
+						existingOp.ArtifactTechID, item.TransportRequestNumber, oldTR, err)
 					continue
 				}
 			}
@@ -323,7 +328,7 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 		} else {
 			existingOp.DeployState = lifecycle.DeployNotStarted
 		}
-		prepared = append(prepared, existingOp)
+		prepared = append(prepared, preparedOp{op: existingOp, oldTR: oldTR})
 	}
 	if len(errOps) > 0 {
 		errMsg := "errors occurred during update artifact tenant operations:\n"
@@ -342,19 +347,24 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 			return err
 		}
 		for i := range prepared {
-			res := tx.Model(&db.ArtifactTenantOperation{}).
-				Where("id = ? AND request_state = ?", prepared[i].ID, lifecycle.RequestPending).
-				Updates(map[string]any{
-					"transport_request_number": prepared[i].TransportRequestNumber,
-					"skip_deploy":              prepared[i].SkipDeploy,
-					"deploy_state":             prepared[i].DeployState,
-					"updated_by":               user,
-				})
+			p := &prepared[i]
+			cols := map[string]any{
+				"skip_deploy":  p.op.SkipDeploy,
+				"deploy_state": p.op.DeployState,
+				"updated_by":   user,
+			}
+			q := tx.Model(&db.ArtifactTenantOperation{}).
+				Where("id = ? AND request_state = ?", p.op.ID, lifecycle.RequestPending)
+			if p.op.TransportRequestNumber != p.oldTR {
+				cols["transport_request_number"] = p.op.TransportRequestNumber
+				q = q.Where("transport_request_number = ?", p.oldTR)
+			}
+			res := q.Updates(cols)
 			if res.Error != nil {
-				return fmt.Errorf("failed to update artifact tenant operation %d: %w", prepared[i].ID, res.Error)
+				return fmt.Errorf("failed to update artifact tenant operation %d: %w", p.op.ID, res.Error)
 			}
 			if res.RowsAffected == 0 {
-				return fmt.Errorf("%w: artifact tenant operation %d was deleted or changed concurrently", ErrContentChanged, prepared[i].ID)
+				return fmt.Errorf("%w: artifact tenant operation %d was deleted or changed concurrently", ErrContentChanged, p.op.ID)
 			}
 		}
 		return tx.Model(&db.DeliveryRequest{}).
@@ -367,7 +377,11 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 		return nil, err
 	}
 	s.NotifyDrUpdated(drID)
-	return prepared, nil
+	result := make([]db.ArtifactTenantOperation, len(prepared))
+	for i := range prepared {
+		result[i] = prepared[i].op
+	}
+	return result, nil
 }
 
 func (s *Service) BatchInsertConditions(conditions []db.Condition) error {
