@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
@@ -80,7 +81,7 @@ func (h *Handler) UpsertDeliveryRule(ctx *gin.Context) {
 
 	if err := h.db.Transaction(func(tx *gorm.DB) error {
 		var topo db.DeliveryTopology
-		if err := tx.First(&topo, *input.TopologyID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&topo, *input.TopologyID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return errTopologyNotFound
 			}

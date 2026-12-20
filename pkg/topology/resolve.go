@@ -141,21 +141,29 @@ func Verify(resolved *ResolvedTopology, env Env) []Issue {
 	if resolved.TransportMode == db.TransportModeTMS && env.Tms == nil {
 		issues = append(issues, Issue{Code: RejectTmsUnreadable, Message: tmsUnreadableMessage(env)})
 	}
-	declared := make(map[string][]TenantInfo, len(resolved.Stages))
+	stageTenants := make(map[string][]TenantInfo, len(resolved.Stages))
 	for _, st := range resolved.Stages {
 		for _, m := range st.Members {
 			if t, ok := env.Tenants[m.TenantID]; ok {
-				declared[st.Name] = append(declared[st.Name], t)
+				stageTenants[st.Name] = append(stageTenants[st.Name], t)
 			}
 		}
 	}
 	for _, st := range resolved.Stages {
 		var upstream []TenantInfo
 		if st.Upstream != "" {
-			upstream = declared[st.Upstream]
+			for _, t := range stageTenants[st.Upstream] {
+				if t.TmsNodeID != 0 {
+					upstream = append(upstream, t)
+				}
+			}
 		}
+		// If no stored upstream member currently has a bound cTMS node (e.g. all
+		// upstream members were deleted or TMS-reset), upstream already reports
+		// NOT_FOUND/NOT_READY/R1; skip R2 on direct children to avoid noisy cascades.
+		needUpstream := len(upstream) > 0
 		for _, m := range st.Members {
-			if _, ex := checkMember(m, st.Name, resolved.TransportMode, st.Upstream != "", upstream, env); ex != nil {
+			if _, ex := checkMember(m, st.Name, resolved.TransportMode, needUpstream, upstream, env); ex != nil {
 				issues = append(issues, Issue{
 					Code:    IssueCode(ex.Cause),
 					Stage:   ex.Stage,

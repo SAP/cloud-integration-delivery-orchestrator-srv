@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
@@ -311,7 +312,7 @@ func (s *Service) GetTopologyRevisionDocument(ctx context.Context, id uint, revi
 func (s *Service) DeleteTopology(ctx context.Context, id uint, user string) error {
 	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var topo db.DeliveryTopology
-		if err := tx.Select("id").First(&topo, id).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&topo, id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrTopologyNotFound
 			}

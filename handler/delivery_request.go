@@ -105,6 +105,10 @@ func (h *Handler) UpdateDr(c *gin.Context) {
 		FailCode(c, http.StatusBadRequest, "DR_RULE_IMMUTABLE", "delivery rule cannot be changed after delivery request creation")
 		return
 	}
+	if req.Name == "" {
+		Fail(c, http.StatusBadRequest, "name cannot be empty")
+		return
+	}
 	user := service.UserID(c)
 	// check and update JIRA
 	if existing.JiraLink != req.JiraLink {
@@ -128,6 +132,9 @@ func (h *Handler) UpdateDr(c *gin.Context) {
 		Fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
+	existing.Name = req.Name
+	existing.Description = req.Description
+	existing.UpdatedBy = user
 	h.svc.NotifyDrUpdated(existing.ID)
 	OK(c, existing)
 }
@@ -535,14 +542,25 @@ func (h *Handler) HandleGenTR(ctx *gin.Context) {
 		return
 	}
 
-	// Reject TR generation on already-approved (frozen) DRs (P2 Decision 6).
+	// Reject TR generation on missing, approved (frozen), or non-draft (e.g. CANCELED)
+	// DRs (P2 Decision 6). Per-DR op isolation is enforced inside GenerateTransportRequest.
 	var dr db.DeliveryRequest
-	if err := h.db.WithContext(ctx.Request.Context()).Select("id", "approved_at").First(&dr, body.DeliveryRequestID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err := h.db.WithContext(ctx.Request.Context()).
+		Select("id", "approved_at", "aggregate_status").
+		First(&dr, body.DeliveryRequestID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			FailErr(ctx, fmt.Errorf("%w: id %d", service.ErrDrNotFound, body.DeliveryRequestID))
+			return
+		}
 		Fail(ctx, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if dr.ApprovedAt != nil {
 		FailErr(ctx, service.ErrDrFrozen)
+		return
+	}
+	if dr.AggregateStatus != lifecycle.AggPending && dr.AggregateStatus != lifecycle.AggWaitingApprove {
+		FailErr(ctx, fmt.Errorf("%w: status is %s", service.ErrDrNotMutable, dr.AggregateStatus))
 		return
 	}
 

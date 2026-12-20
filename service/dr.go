@@ -55,6 +55,9 @@ func (s *Service) QueryDrWithAssociations(drID uint) (dr *db.DeliveryRequest, er
 			return db.Order("created_at asc")
 		}).
 		First(&dr, drID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w: id %d", ErrDrNotFound, drID)
+		}
 		return nil, fmt.Errorf("failed to query delivery request %d: %w", drID, err)
 	}
 	return
@@ -101,6 +104,9 @@ func (s *Service) DeleteTenantOps(drID uint, opIDs []uint) error {
 	if err := s.DB.Transaction(func(tx *gorm.DB) error {
 		var dr db.DeliveryRequest
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&dr, drID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: id %d", ErrDrNotFound, drID)
+			}
 			return fmt.Errorf("failed to load delivery request %d: %w", drID, err)
 		}
 		if err := checkDrMutable(&dr); err != nil {
@@ -149,7 +155,7 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 	}
 	dr, err := s.QueryDrWithAssociations(drID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query delivery request %d: %s", drID, err)
+		return nil, fmt.Errorf("failed to query delivery request %d: %w", drID, err)
 	}
 	sourceTenant := dr.SourceTenant
 	rule, err := s.GetDeliveryRuleWithAcc(dr.DeliveryRuleID)
@@ -274,7 +280,7 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 	}
 	dr, err := s.QueryDrWithAssociations(drID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query delivery request %d: %s", drID, err)
+		return nil, fmt.Errorf("failed to query delivery request %d: %w", drID, err)
 	}
 	sourceTenant := dr.SourceTenant
 
@@ -336,8 +342,19 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 			return err
 		}
 		for i := range prepared {
-			if err := tx.Save(&prepared[i]).Error; err != nil {
-				return fmt.Errorf("failed to update artifact tenant operation %d: %w", prepared[i].ID, err)
+			res := tx.Model(&db.ArtifactTenantOperation{}).
+				Where("id = ? AND request_state = ?", prepared[i].ID, lifecycle.RequestPending).
+				Updates(map[string]any{
+					"transport_request_number": prepared[i].TransportRequestNumber,
+					"skip_deploy":              prepared[i].SkipDeploy,
+					"deploy_state":             prepared[i].DeployState,
+					"updated_by":               user,
+				})
+			if res.Error != nil {
+				return fmt.Errorf("failed to update artifact tenant operation %d: %w", prepared[i].ID, res.Error)
+			}
+			if res.RowsAffected == 0 {
+				return fmt.Errorf("%w: artifact tenant operation %d was deleted or changed concurrently", ErrContentChanged, prepared[i].ID)
 			}
 		}
 		return tx.Model(&db.DeliveryRequest{}).

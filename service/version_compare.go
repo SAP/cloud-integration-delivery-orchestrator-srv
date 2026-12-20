@@ -104,7 +104,7 @@ func versionCompareScopeFromDef(def topology.Definition, env topology.Env, tenan
 		break
 	}
 	if scope.source.ID == 0 {
-		return versionCompareScope{}, fmt.Errorf("topology %q source tenant is missing or not onboarded", def.Name)
+		return versionCompareScope{}, errcode.NewInvalid("SOURCE_TENANT_UNAVAILABLE", fmt.Sprintf("topology %q source tenant is missing or not onboarded", def.Name))
 	}
 
 	for _, st := range res.Resolved.Stages {
@@ -129,6 +129,9 @@ func (s *Service) resolveVersionCompareScope(ctx context.Context, rule *db.Deliv
 	}
 	cur, err := s.loadTopology(ctx, *rule.TopologyID)
 	if err != nil {
+		if errors.Is(err, ErrTopologyNotFound) {
+			return versionCompareScope{}, fmt.Errorf("%w: %w", ErrBoundTopologyDeleted, err)
+		}
 		return versionCompareScope{}, err
 	}
 	var tenants []db.CpiTenant
@@ -157,7 +160,7 @@ func (s *Service) TriggerVersionCompare(ruleID uint, triggeredBy string) (Trigge
 	var rule db.DeliveryRule
 	if err := s.DB.First(&rule, ruleID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return TriggerResult{}, fmt.Errorf("delivery rule %d not found", ruleID)
+			return TriggerResult{}, fmt.Errorf("%w: %d", ErrDeliveryRuleNotFound, ruleID)
 		}
 		return TriggerResult{}, fmt.Errorf("failed to load delivery rule %d: %w", ruleID, err)
 	}

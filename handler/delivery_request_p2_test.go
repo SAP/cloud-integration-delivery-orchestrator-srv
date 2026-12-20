@@ -136,11 +136,17 @@ func TestPhase3_UpdateDrRuleImmutable_RefreshPlan_AndApproveContentSeq(t *testin
 		t.Fatalf("expected 400 DR_RULE_IMMUTABLE, got %d %s", w.Code, w.Body.String())
 	}
 
-	// 2. UpdateDr allows updating Name without incrementing content_seq
+	// 2. UpdateDr allows updating Name without incrementing content_seq and returns the updated fields (R2-M6),
+	//    and rejects empty Name.
 	w = call(r, "PUT", "/api/v1/deliveryRequest", "application/json",
-		fmt.Sprintf(`{"ID":%d,"Name":"dr-p3-renamed","DeliveryRuleID":%d}`, drID, rule1.ID), scopes)
-	if w.Code != http.StatusOK {
-		t.Fatalf("update DR name failed: %d %s", w.Code, w.Body.String())
+		fmt.Sprintf(`{"ID":%d,"Name":"","DeliveryRuleID":%d}`, drID, rule1.ID), scopes)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty Name must return 400, got %d %s", w.Code, w.Body.String())
+	}
+	w = call(r, "PUT", "/api/v1/deliveryRequest", "application/json",
+		fmt.Sprintf(`{"ID":%d,"Name":"dr-p3-renamed","Description":"updated desc","DeliveryRuleID":%d}`, drID, rule1.ID), scopes)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"Name":"dr-p3-renamed"`) || !strings.Contains(w.Body.String(), `"Description":"updated desc"`) {
+		t.Fatalf("update DR must return updated Name & Description, got %d %s", w.Code, w.Body.String())
 	}
 	var updated db.DeliveryRequest
 	database.First(&updated, drID)
@@ -201,5 +207,51 @@ func TestPhase3_UpdateDrRuleImmutable_RefreshPlan_AndApproveContentSeq(t *testin
 	w = call(r, "GET", "/api/v1/deliveryRequest/999999/drift", "", "", "DeliveryRequest.Read")
 	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "DR_NOT_FOUND") {
 		t.Fatalf("expected 404 DR_NOT_FOUND for unknown DR drift, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 8. R2-H2: HandleGenTR rejects unknown DR (404) and CANCELED DR (400 DR_NOT_MUTABLE),
+	//    and passing a frozen DR's op ID under a draft DR never mutates the frozen DR's op.
+	w = call(r, "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/generateTR", updated.SourceTenantID), "application/json",
+		fmt.Sprintf(`{"deliveryRequestID":999999,"artifactOperationIDs":[%d]}`, op.ID), scopes)
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "DR_NOT_FOUND") {
+		t.Fatalf("generateTR on unknown DR must return 404 DR_NOT_FOUND, got %d %s", w.Code, w.Body.String())
+	}
+	database.Model(&db.ArtifactTenantOperation{}).Where("id = ?", op.ID).Update("request_state", lifecycle.RequestReady)
+	draftDR := db.DeliveryRequest{
+		Name: "dr-p3-draft-2", DeliveryRuleID: rule1.ID, SourceTenantID: updated.SourceTenantID,
+		AggregateStatus: lifecycle.AggPending,
+	}
+	database.Create(&draftDR)
+	w = call(r, "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/generateTR", updated.SourceTenantID), "application/json",
+		fmt.Sprintf(`{"deliveryRequestID":%d,"artifactOperationIDs":[%d]}`, draftDR.ID, op.ID), scopes)
+	if w.Code == http.StatusOK {
+		t.Fatalf("generateTR with foreign op must not succeed, got %d %s", w.Code, w.Body.String())
+	}
+	var frozenOpAfter db.ArtifactTenantOperation
+	database.First(&frozenOpAfter, op.ID)
+	if frozenOpAfter.RequestState != lifecycle.RequestReady {
+		t.Fatalf("cross-DR generateTR mutated frozen DR op state to %s", frozenOpAfter.RequestState)
+	}
+	canceledDR := db.DeliveryRequest{
+		Name: "dr-p3-canceled", DeliveryRuleID: rule1.ID, SourceTenantID: updated.SourceTenantID,
+		AggregateStatus: lifecycle.AggCanceled,
+	}
+	database.Create(&canceledDR)
+	canceledOp := db.ArtifactTenantOperation{DeliveryRequestID: canceledDR.ID, TenantID: updated.SourceTenantID, ArtifactTechID: "art-c"}
+	database.Create(&canceledOp)
+	w = call(r, "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/generateTR", updated.SourceTenantID), "application/json",
+		fmt.Sprintf(`{"deliveryRequestID":%d,"artifactOperationIDs":[%d]}`, canceledDR.ID, canceledOp.ID), scopes)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "DR_NOT_MUTABLE") {
+		t.Fatalf("generateTR on CANCELED DR must return 400 DR_NOT_MUTABLE, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 9. R2-M8: refreshTopology / approve on unknown DR return 404 DR_NOT_FOUND (not 500).
+	w = call(r, "POST", "/api/v1/deliveryRequest/999999/refreshTopology", "", "", scopes)
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "DR_NOT_FOUND") {
+		t.Fatalf("refreshTopology unknown DR: expected 404 DR_NOT_FOUND, got %d %s", w.Code, w.Body.String())
+	}
+	w = call(r, "POST", "/api/v1/deliveryRequest/approve", "application/json", `{"deliveryRequestId":999999,"contentSeq":0}`, scopes)
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "DR_NOT_FOUND") {
+		t.Fatalf("approve unknown DR: expected 404 DR_NOT_FOUND, got %d %s", w.Code, w.Body.String())
 	}
 }

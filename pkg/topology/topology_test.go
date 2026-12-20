@@ -1137,6 +1137,21 @@ func TestVerify(t *testing.T) {
 		if len(issues) != 1 || issues[0].Code != IssueCode(CauseNotReady) || issues[0].Stage != "ctest" {
 			t.Fatalf("expected only NOT_READY on ctest (no false R2 cascade on prod), got %+v", issues)
 		}
+
+		// R2-L1: When ALL upstream members lose their TMS node (e.g. TMS Reset sets TmsNodeID=0)
+		// or are deleted, direct children must not get noisy "missing route from (no remaining members)" cascades.
+		eReset := env(tenant(1, "s", 10, nil), tenant(2, "m1", 0, nil), tenant(3, "m2", 0, nil), tenant(4, "e1", 30, nil))
+		eReset.Tms = e.Tms
+		m1r, m2r := eReset.Tenants[2], eReset.Tenants[3]
+		m1r.TmsReady, m1r.TmsExtensionState = false, "not_started"
+		m2r.TmsReady, m2r.TmsExtensionState = false, "not_started"
+		eReset.Tenants[2], eReset.Tenants[3] = m1r, m2r
+		issuesReset := Verify(resolved, eReset)
+		for _, iss := range issuesReset {
+			if iss.Stage == "prod" {
+				t.Fatalf("expected no cascaded R2 noise on prod when upstream nodes are 0, got %+v", issuesReset)
+			}
+		}
 	})
 
 	t.Run("L2: R3 cTMS unreadable preserves NOT_READY and NOT_FOUND issues", func(t *testing.T) {

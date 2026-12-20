@@ -185,7 +185,7 @@ func (s *Service) GenerateTransportRequest(ctx context.Context, tenantID, delive
 	// ── 0. Set all target ops to TR_GENERATING unconditionally.
 	//    Covers both the InsertOps path (NOT_REQUESTED) and the manual retry path (TR_FAILED).
 	if dbErr := s.DB.WithContext(ctx).Model(&db.ArtifactTenantOperation{}).
-		Where("id IN ?", artifactOperationIDs).
+		Where("id IN ? AND delivery_request_id = ?", artifactOperationIDs, deliveryRequestID).
 		Updates(map[string]any{
 			"request_state": lifecycle.RequestTrGenerating,
 			"tr_error":      "",
@@ -202,7 +202,7 @@ func (s *Service) GenerateTransportRequest(ctx context.Context, tenantID, delive
 			Message:           fmt.Sprintf("TR generation failed: %s", err.Error()),
 		}})
 		if dbErr := s.DB.WithContext(ctx).Model(&db.ArtifactTenantOperation{}).
-			Where("id IN ?", artifactOperationIDs).
+			Where("id IN ? AND delivery_request_id = ?", artifactOperationIDs, deliveryRequestID).
 			Updates(map[string]any{
 				"request_state": lifecycle.RequestTrFailed,
 				"tr_error":      err.Error(),

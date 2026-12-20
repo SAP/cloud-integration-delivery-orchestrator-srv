@@ -175,7 +175,7 @@ func BuildTmsView(def Definition, env Env) (TmsView, error) {
 		return routes[i].TargetNodeID < routes[j].TargetNodeID
 	})
 
-	// 3. Missing R2 routes derived directly from evaluateEnv's UNREACHABLE exclusions.
+	// 3. Missing R2 routes derived directly from checkMember's UNREACHABLE exclusions.
 	missing := make([]TmsViewMissingRoute, 0)
 	for _, ex := range p.out.Resolved.Report.Excluded {
 		if ex.Cause != CauseUnreachable {

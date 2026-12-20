@@ -238,6 +238,9 @@ func (s *Service) RefreshDrTopology(ctx context.Context, drID uint, user string)
 		if err := checkDrMutable(&locked); err != nil {
 			return err
 		}
+		if locked.ContentSeq != dr.ContentSeq {
+			return ErrContentChanged
+		}
 		newSeq = locked.ContentSeq + 1
 		if err := tx.Model(&locked).
 			Select("ResolvedTopology", "ContentSeq", "UpdatedBy").
