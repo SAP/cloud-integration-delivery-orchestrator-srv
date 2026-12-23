@@ -49,8 +49,6 @@ const (
 // acquireTenantForTR atomically validates that the tenant is ready for TR
 // generation using SELECT FOR UPDATE, preventing concurrent state transitions
 // from racing past the readiness gate.
-// Note: SQLite (used in tests) silently ignores FOR UPDATE; the lock guarantee
-// is production-only (PostgreSQL).
 func (s *Service) acquireTenantForTR(ctx context.Context, tenantID uint) (db.CpiTenant, error) {
 	var tenant db.CpiTenant
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

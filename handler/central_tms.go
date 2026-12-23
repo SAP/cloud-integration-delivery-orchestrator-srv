@@ -9,7 +9,6 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tms"
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 )
 
 // GetCentralTmsContext returns the current Central TMS configuration from the
@@ -71,14 +70,7 @@ func (h *Handler) UpsertCentralTmsContext(ctx *gin.Context) {
 
 	result, err := h.svc.UpsertCentralTmsContext(ctx.Request.Context(), destName)
 	if err != nil {
-		switch {
-		case errors.Is(err, service.ErrTmsBootstrapInProgress):
-			FailCode(ctx, 409, "TMS_BOOTSTRAP_IN_PROGRESS", err.Error())
-		case errors.Is(err, service.ErrTmsConfigConflict):
-			FailCode(ctx, 409, "TMS_CONFIG_CHANGED", err.Error())
-		default:
-			Fail(ctx, 500, err.Error())
-		}
+		FailErr(ctx, err)
 		return
 	}
 

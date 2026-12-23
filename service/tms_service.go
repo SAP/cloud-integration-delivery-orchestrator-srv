@@ -36,8 +36,8 @@ const singletonTmsContextID = 1
 // ErrTmsConfigConflict is returned when another Reconfigure advanced the
 // Central TMS configuration version between the time this call read the version
 // and the time it committed (optimistic concurrency conflict). The caller should
-// reload and retry. Handlers map this to 409.
-var ErrTmsConfigConflict = errcode.NewConflict("TMS_CONFIG_CONFLICT", "central TMS configuration changed concurrently")
+// reload and retry. Handlers map this to 409 TMS_CONFIG_CHANGED.
+var ErrTmsConfigConflict = errcode.NewConflict("TMS_CONFIG_CHANGED", "central TMS configuration changed concurrently")
 
 // UpsertCentralTmsContextResult holds the saved context and how many tenants
 // were invalidated by Rule 4.

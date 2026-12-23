@@ -322,15 +322,18 @@ func (s *Service) GetCurrentNodeRoutes(ctx context.Context, tenantID uint) (*Get
 	if tenant.TmsSourceNodeID == 0 {
 		return nil, ErrNodeNotRegistered
 	}
+	if s.TMS == nil {
+		return nil, fmt.Errorf("GetCurrentNodeRoutes: %w: TMS not configured", ErrTmsDependencyUnavailable)
+	}
 
 	tmsClient, _, err := s.TMS.Get(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("GetCurrentNodeRoutes: get TMS client: %w", err)
+		return nil, fmt.Errorf("GetCurrentNodeRoutes: %w: get TMS client: %s", ErrTmsDependencyUnavailable, err)
 	}
 
 	all, err := tmsClient.GetRoutes(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("GetCurrentNodeRoutes: get routes: %w", err)
+		return nil, fmt.Errorf("GetCurrentNodeRoutes: %w: get routes: %s", ErrTmsDependencyUnavailable, err)
 	}
 	var routes []db.TransportRoute
 	for _, r := range all {

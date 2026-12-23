@@ -2,8 +2,8 @@ package service
 
 // p0_integration_test.go — RFC 032 P0 §6.1 automated test coverage.
 //
-// Tests in this file use the lightweight per-test SQLite DB (newTestSvc) for
-// state-machine and DB-level assertions.  They do NOT test the full HTTP
+// Tests in this file use isolated per-test PostgreSQL databases (newTestSvc)
+// for state-machine and DB-level assertions.  They do NOT test the full HTTP
 // handler layer — those are in handler/p0_integration_test.go.
 
 import (
@@ -291,17 +291,9 @@ func TestUpsertCentralTms_ConcurrentReconfigure_Invariant(t *testing.T) {
 }
 
 // §6.3.2 / singleton: two FIRST-EVER reconfigures racing on an empty table must
-// not create two config rows. The invariant asserted here is the core guarantee
-// of the fixed-singleton-key approach: the table ends with exactly ONE row at
-// generation 1, never two.
-//
-// NOTE ON COVERAGE: under Postgres the loser's INSERT collides on the fixed
-// primary key (SQLSTATE 23505) and its transaction rolls back, so exactly one
-// call succeeds. The in-memory SQLite test DB does not reproduce that isolation
-// (clause.Locking is ignored and the single connection lets both transactions
-// observe an empty table), so the loser may silently resolve to the same single
-// row instead of erroring. Either way the single-row invariant holds, which is
-// what this test pins; the "exactly one success" half is a Postgres property.
+// not create two config rows. Under PostgreSQL the loser's INSERT collides on
+// the fixed primary key (SQLSTATE 23505) and rolls back, so the table always
+// ends with a single row.
 func TestUpsertCentralTms_ConcurrentFirstTime_SingleRow(t *testing.T) {
 	database := newTestDB(t)
 	for i := 0; i < 50; i++ {
@@ -333,11 +325,7 @@ func TestUpsertCentralTms_ConcurrentFirstTime_SingleRow(t *testing.T) {
 			t.Fatalf("iter %d: no first-time reconfigure succeeded (errs=%v)", i, errs)
 		}
 
-		// Core invariant: exactly one row, never two — regardless of how the loser
-		// resolved. (Generation is 1 under Postgres, where the loser's INSERT fails
-		// on the PK; under SQLite's weaker isolation the loser may instead fall
-		// through to an UPDATE and leave generation at 2 — still a single row, which
-		// is the guarantee this approach provides.)
+		// Core invariant: exactly one row, never two.
 		var count int64
 		database.Model(&db.CentralTmsContext{}).Count(&count)
 		if count != 1 {

@@ -395,6 +395,21 @@ func TestSyncImportState_CreatesTargetOpsAndWarningConditions(t *testing.T) {
 	if !hasSuccess || !hasWarn {
 		t.Fatalf("unexpected import conditions: %+v", conditions)
 	}
+
+	// Wait for the background TriggerGitSync goroutine in syncImportState to
+	// write its completion Condition before t.Cleanup deletes the DR.
+	waitFor(t, "async git sync condition", func() error {
+		var count int64
+		if err := testDB.Model(&db.Condition{}).
+			Where("delivery_request_id = ? AND message LIKE ?", fx.dr.ID, "git sync %").
+			Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			return errors.New("waiting for async git sync condition")
+		}
+		return nil
+	})
 }
 
 func TestSyncImportState_MissingTmsNodeReportsErrorCondition(t *testing.T) {

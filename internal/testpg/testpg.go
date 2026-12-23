@@ -24,21 +24,16 @@ import (
 // Server wraps a running embedded PostgreSQL instance started for one test
 // binary (TestMain). Call Stop() before exiting TestMain.
 type Server struct {
-	pg       *embeddedpostgres.EmbeddedPostgres
-	port     uint32
-	tmpDir   string
-	adminDB  *sql.DB
-	dbSeq    atomic.Uint64
-	baseConf embeddedpostgres.Config
+	pg      *embeddedpostgres.EmbeddedPostgres
+	port    uint32
+	tmpDir  string
+	adminDB *sql.DB
+	dbSeq   atomic.Uint64
 }
 
 // Start launches a fresh embedded PostgreSQL server on an ephemeral localhost
 // port with isolated runtime/data directories.
 func Start() (*Server, error) {
-	port, err := freePort()
-	if err != nil {
-		return nil, fmt.Errorf("testpg: allocate port: %w", err)
-	}
 	tmpDir, err := os.MkdirTemp("", "cpidelivery-testpg-*")
 	if err != nil {
 		return nil, fmt.Errorf("testpg: mkdir temp: %w", err)
@@ -56,8 +51,9 @@ func Start() (*Server, error) {
 		return nil, fmt.Errorf("testpg: mkdir cache: %w", err)
 	}
 
-	// Serialize binary cache download/extraction across parallel `go test ./...`
-	// package binaries so a cold cache never gets corrupted by concurrent writes.
+	// Serialize binary cache download/extraction AND ephemeral port binding across
+	// parallel `go test ./...` package binaries so a cold cache never corrupts and
+	// two concurrent packages never grab the same port before postgres binds it.
 	lockFile, err := os.OpenFile(cacheDir+".lock", os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
@@ -72,6 +68,12 @@ func Start() (*Server, error) {
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 		_ = lockFile.Close()
 	}()
+
+	port, err := freePort()
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return nil, fmt.Errorf("testpg: allocate port: %w", err)
+	}
 
 	cfg := embeddedpostgres.DefaultConfig().
 		Version(embeddedpostgres.V15).
@@ -106,11 +108,10 @@ func Start() (*Server, error) {
 	}
 
 	return &Server{
-		pg:       pg,
-		port:     port,
-		tmpDir:   tmpDir,
-		adminDB:  adminDB,
-		baseConf: cfg,
+		pg:      pg,
+		port:    port,
+		tmpDir:  tmpDir,
+		adminDB: adminDB,
 	}, nil
 }
 

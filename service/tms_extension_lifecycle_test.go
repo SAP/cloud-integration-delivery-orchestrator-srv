@@ -176,7 +176,7 @@ func TestTmsTransitions_BootstrappingBlocksReset(t *testing.T) {
 	}
 }
 
-// newTestSvc creates a Service with a per-test in-memory SQLite DB.
+// newTestSvc creates a Service with an isolated per-test PostgreSQL DB.
 // Sets minimal provider mocks (CPI, CAS) so nil-pointer panics don't occur
 // when service methods call provider.Invalidate after transactions.
 func newTestSvc(t *testing.T) (*Service, *gorm.DB) {

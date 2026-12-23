@@ -174,11 +174,39 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 		t.Errorf("PreviewBootstrap invalid JWT: got %d (%s), want 400 (BOOTSTRAP_PRECONDITION_FAILED)", w.Code, code)
 	}
 
-	// 4. 502 BAD GATEWAY when Central TMS dependency is unavailable.
+	// 4. 502 BAD GATEWAY when Central TMS dependency is unavailable (both SelectTmsNode and GetTmsExtensionRoutes).
 	tmsProv.err = context.DeadlineExceeded
 	w = req("POST", "/api/v1/cpiTenant/"+idStr(configured.ID)+"/tms-extension/node", `{"nodeId":10,"nodeName":"NODE-10"}`)
 	code, _ = decodeErrBody(t, w)
 	if w.Code != http.StatusBadGateway || code != "GATEWAY_UNAVAILABLE" {
 		t.Errorf("SelectTmsNode TMS down: got %d (%s), want 502 (GATEWAY_UNAVAILABLE)", w.Code, code)
+	}
+
+	bound := db.CpiTenant{
+		Name:              "t-bound",
+		CfApiEndpoint:     "https://cf.a",
+		CfOrg:             "org-5",
+		LifecycleState:    lifecycle.TenantReady,
+		TmsExtensionState: lifecycle.TmsNodeConfirmed,
+		TmsSourceNodeID:   10,
+		TmsSourceNodeName: "NODE-10",
+	}
+	if err := database.Create(&bound).Error; err != nil {
+		t.Fatal(err)
+	}
+	w = req("GET", "/api/v1/cpiTenant/"+idStr(bound.ID)+"/tms-extension/routes", "")
+	code, _ = decodeErrBody(t, w)
+	if w.Code != http.StatusBadGateway || code != "GATEWAY_UNAVAILABLE" {
+		t.Errorf("GetTmsExtensionRoutes TMS down: got %d (%s), want 502 (GATEWAY_UNAVAILABLE)", w.Code, code)
+	}
+
+	// 5. SelectTmsNode concurrent TMS config change returns 409 TMS_CONFIG_CHANGED
+	// (matching frontend SystemConfigView contract).
+	tmsProv.err = nil
+	tmsProv.gen = 999 // mismatches DB generation=1
+	w = req("POST", "/api/v1/cpiTenant/"+idStr(configured.ID)+"/tms-extension/node", `{"nodeId":10,"nodeName":"NODE-10"}`)
+	code, _ = decodeErrBody(t, w)
+	if w.Code != http.StatusConflict || code != "TMS_CONFIG_CHANGED" {
+		t.Errorf("SelectTmsNode config conflict: got %d (%s), want 409 (TMS_CONFIG_CHANGED)", w.Code, code)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -211,9 +212,10 @@ func newTestCleanup(t *testing.T) *testCleanup {
 		if tc.cleanIncludedPkgs {
 			testDB.Unscoped().Where("1 = 1").Delete(&db.VersionCompareIncludedPackage{})
 		}
-		// Delete conditions, ops, DRs for tracked delivery requests
+		// Delete conditions, git snapshots, ops, DRs for tracked delivery requests
 		if len(tc.drIDs) > 0 {
 			testDB.Unscoped().Where("delivery_request_id IN ?", tc.drIDs).Delete(&db.Condition{})
+			testDB.Unscoped().Where("delivery_request_id IN ?", tc.drIDs).Delete(&db.GitArtifactSnapshot{})
 			testDB.Unscoped().Where("delivery_request_id IN ?", tc.drIDs).Delete(&db.ArtifactTenantOperation{})
 			testDB.Unscoped().Where("id IN ?", tc.drIDs).Delete(&db.DeliveryRequest{})
 		}
@@ -225,13 +227,19 @@ func newTestCleanup(t *testing.T) *testCleanup {
 		if len(tc.ruleIDs) > 0 {
 			testDB.Unscoped().Where("id IN ?", tc.ruleIDs).Delete(&db.DeliveryRule{})
 		}
-		// Delete topologies & revisions
+		// Delete topologies & revisions (inside a tx so revisions are never
+		// orphaned if a topology row still has an FK reference).
 		if len(tc.topoIDs) > 0 {
-			testDB.Unscoped().Where("topology_id IN ?", tc.topoIDs).Delete(&db.DeliveryTopologyRevision{})
-			testDB.Unscoped().Where("id IN ?", tc.topoIDs).Delete(&db.DeliveryTopology{})
+			_ = testDB.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Unscoped().Where("topology_id IN ?", tc.topoIDs).Delete(&db.DeliveryTopologyRevision{}).Error; err != nil {
+					return err
+				}
+				return tx.Unscoped().Where("id IN ?", tc.topoIDs).Delete(&db.DeliveryTopology{}).Error
+			})
 		}
 		// Delete tenants
 		if len(tc.tenantIDs) > 0 {
+			testDB.Unscoped().Where("cpi_tenant_id IN ?", tc.tenantIDs).Delete(&db.GitArtifactSnapshot{})
 			testDB.Unscoped().Where("id IN ?", tc.tenantIDs).Delete(&db.CpiTenant{})
 		}
 	})
@@ -643,16 +651,19 @@ func (m *mockCasClient) Authenticate(_ context.Context) error { return nil }
 
 // --- Additional Seed Helpers ---
 
+var seedSeq atomic.Uint64
+
 // seedDeliveryRequest creates a DR in the test DB, tracks it for cleanup, and returns it.
 // When SourceTenantID or DeliveryRuleID is omitted (0), a minimal backing tenant
 // and/or rule is created automatically so real PostgreSQL foreign-key constraints hold.
 func seedDeliveryRequest(t *testing.T, tc *testCleanup, dr db.DeliveryRequest) db.DeliveryRequest {
 	t.Helper()
 	if dr.SourceTenantID == 0 {
+		seq := seedSeq.Add(1)
 		src := db.CpiTenant{
-			Name:          fmt.Sprintf("seed-src-%d", time.Now().UnixNano()),
+			Name:          fmt.Sprintf("seed-src-%d", seq),
 			CfApiEndpoint: "https://api.cf.test.local",
-			CfOrg:         fmt.Sprintf("seed-org-%d", time.Now().UnixNano()),
+			CfOrg:         fmt.Sprintf("seed-org-%d", seq),
 		}
 		if err := testDB.Create(&src).Error; err != nil {
 			t.Fatalf("seedDeliveryRequest: create default source tenant: %v", err)
@@ -661,8 +672,9 @@ func seedDeliveryRequest(t *testing.T, tc *testCleanup, dr db.DeliveryRequest) d
 		dr.SourceTenantID = src.ID
 	}
 	if dr.DeliveryRuleID == 0 {
+		seq := seedSeq.Add(1)
 		rule := db.DeliveryRule{
-			Name:           fmt.Sprintf("seed-rule-%d", time.Now().UnixNano()),
+			Name:           fmt.Sprintf("seed-rule-%d", seq),
 			VersionPattern: "*.*.*",
 			Active:         true,
 		}

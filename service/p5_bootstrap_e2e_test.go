@@ -396,6 +396,60 @@ func TestApplyBootstrap_Phase3ApplyStartFailed_RollsBack(t *testing.T) {
 	}
 }
 
+func TestApplyTmsExtension_Phase3ApplyStartFailed_RollsBack(t *testing.T) {
+	database := newTestDB(t)
+	seedCentralTmsGen(t, database, 1)
+	cfSrv := newFakeCFServer(t, "org-1", "space-1")
+	l, _ := zap.NewDevelopment()
+	svc := &Service{
+		DB:     database,
+		Logger: l.Sugar(),
+		CPI:    &mockCpiProvider{},
+		CAS:    &mockCasProvider{},
+		TMS: &mockTmsProvider{
+			client: &mockTMSClient{nodes: []db.TransportNode{{ID: 10, Name: "NODE-10"}}},
+			db:     database,
+		},
+	}
+
+	tenant := db.CpiTenant{
+		Name:              "p5-l21-tms-startfail",
+		CfApiEndpoint:     cfSrv.srv.URL,
+		CfOrg:             "org-1",
+		CfSpace:           "space-1",
+		LifecycleState:    lifecycle.TenantReady,
+		TmsExtensionState: lifecycle.TmsNodeConfirmed,
+		TmsSourceNodeID:   10,
+		TmsSourceNodeName: "NODE-10",
+	}
+	if err := database.Create(&tenant).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := database.Callback().Create().Before("gorm:create").Register("test:fail_tms_job_create", func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Table == "tenant_bootstrap_jobs" {
+			_ = tx.AddError(errors.New("simulated tms job insert failure"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.ApplyTmsExtension(context.Background(), tenant.ID, fakeJWT("u1")); err == nil {
+		t.Fatal("expected ApplyTmsExtension to fail in Phase 3 job creation")
+	}
+
+	var got db.CpiTenant
+	if err := database.First(&got, tenant.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.TmsExtensionState != lifecycle.TmsNodeConfirmed {
+		t.Errorf("TmsExtensionState = %q, want %q after Phase 3 rollback", got.TmsExtensionState, lifecycle.TmsNodeConfirmed)
+	}
+	if got.TmsBlockingReason != lifecycle.ReasonApplyStartFailed {
+		t.Errorf("TmsBlockingReason = %q, want %q", got.TmsBlockingReason, lifecycle.ReasonApplyStartFailed)
+	}
+}
+
 // ── RFC 033 §12 (1): Bootstrap write invalidates BOTH resolver & CPI manager ──
 
 func TestRunBootstrap_InvalidatesResolverAndManager_ReturnsNewURL(t *testing.T) {
