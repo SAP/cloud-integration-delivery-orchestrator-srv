@@ -226,7 +226,8 @@ func TestBatchImportTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		t.Fatalf("expected skip error to mention op #%d, got: %s", opDowngrade.ID, err.Error())
 	}
 
-	// Verify: valid op moved to InProgress
+	// Verify: valid op moved to InProgress and the async import goroutine finishes
+	// recording its success condition before cleanup deletes the DR.
 	waitFor(t, "valid op imported", func() error {
 		var validOp db.ArtifactTenantOperation
 		if err := testDB.First(&validOp, opValid.ID).Error; err != nil {
@@ -234,6 +235,15 @@ func TestBatchImportTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		}
 		if validOp.ImportState != lifecycle.ImportInProgress {
 			return fmt.Errorf("valid op state = %s, want InProgress", validOp.ImportState)
+		}
+		var successCount int64
+		if err := testDB.Model(&db.Condition{}).
+			Where("delivery_request_id = ? AND state = ?", fx.dr.ID, lifecycle.CondSuccess).
+			Count(&successCount).Error; err != nil {
+			return err
+		}
+		if successCount == 0 {
+			return errors.New("waiting for async import success condition")
 		}
 		return nil
 	})
@@ -415,7 +425,8 @@ func TestBatchDeployTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		t.Fatalf("expected skip error to mention op #%d, got: %s", opWrongTenant.ID, err.Error())
 	}
 
-	// Verify: valid op moved to DeployInProgress
+	// Verify: valid op moved to DeployInProgress and the async deploy goroutine
+	// finishes recording its success condition before cleanup deletes the DR.
 	waitFor(t, "valid op deployed", func() error {
 		var validOp db.ArtifactTenantOperation
 		if err := testDB.First(&validOp, opValid.ID).Error; err != nil {
@@ -423,6 +434,15 @@ func TestBatchDeployTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		}
 		if validOp.DeployState != lifecycle.DeployInProgress {
 			return fmt.Errorf("valid op state = %s, want DeployInProgress", validOp.DeployState)
+		}
+		var successCount int64
+		if err := testDB.Model(&db.Condition{}).
+			Where("delivery_request_id = ? AND state = ?", fx.dr.ID, lifecycle.CondSuccess).
+			Count(&successCount).Error; err != nil {
+			return err
+		}
+		if successCount == 0 {
+			return errors.New("waiting for async deploy success condition")
 		}
 		return nil
 	})

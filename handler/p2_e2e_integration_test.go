@@ -17,9 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
@@ -107,15 +105,7 @@ const e2eFullScopes = "DeliveryRule.Read,DeliveryRule.Manage,CpiTenant.Read,CpiT
 func newP2E2ERouter(t *testing.T) (*gin.Engine, *gorm.DB, *e2eTmsClient) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	database, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sqlDB, err := database.DB(); err == nil {
-		sqlDB.SetMaxOpenConns(1)
-	}
+	database := pgServer.NewDatabase(t)
 	if err := database.AutoMigrate(
 		&db.CpiTenant{}, &db.CentralTmsContext{}, &db.DeliveryTopology{}, &db.DeliveryTopologyRevision{},
 		&db.DeliveryRule{}, &db.DeliveryRequest{}, &db.ArtifactTenantOperation{}, &db.Condition{}, &db.DataMigration{},

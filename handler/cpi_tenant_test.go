@@ -8,23 +8,16 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 )
 
-// newTestHandler creates a Handler with an in-memory SQLite DB for use in handler tests.
+// newTestHandler creates a Handler with an isolated PostgreSQL DB for use in handler tests.
 func newTestHandler(t *testing.T) (*Handler, *gorm.DB) {
 	t.Helper()
-	database, err := gorm.Open(sqlite.Open("file::memory:?cache=shared&mode=memory"), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
+	database := pgServer.NewDatabase(t)
 	if err := database.AutoMigrate(&db.CpiTenant{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

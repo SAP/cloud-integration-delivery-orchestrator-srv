@@ -1,11 +1,9 @@
 package handler
 
 import (
-	"errors"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
 )
 
 // parseTenantID extracts and validates the :id URL parameter.
@@ -43,11 +41,7 @@ func (h *Handler) PreviewBootstrap(ctx *gin.Context) {
 
 	preview, err := h.svc.PreviewBootstrap(ctx.Request.Context(), tenantID, body.CfToken)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-			return
-		}
-		Fail(ctx, 500, err.Error())
+		FailErr(ctx, err)
 		return
 	}
 
@@ -77,11 +71,7 @@ func (h *Handler) ApplyBootstrap(ctx *gin.Context) {
 
 	jobID, err := h.svc.ApplyBootstrap(ctx.Request.Context(), tenantID, body.CfToken)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-			return
-		}
-		Fail(ctx, 500, err.Error())
+		FailErr(ctx, err)
 		return
 	}
 
@@ -99,11 +89,7 @@ func (h *Handler) GetBootstrapStatus(ctx *gin.Context) {
 
 	job, err := h.svc.GetBootstrapStatus(tenantID)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "no bootstrap job found for tenant")
-			return
-		}
-		Fail(ctx, 500, err.Error())
+		FailErr(ctx, err)
 		return
 	}
 
@@ -132,11 +118,7 @@ func (h *Handler) RetryBootstrap(ctx *gin.Context) {
 
 	jobID, err := h.svc.ApplyBootstrap(ctx.Request.Context(), tenantID, body.CfToken)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-			return
-		}
-		Fail(ctx, 409, err.Error())
+		FailErr(ctx, err)
 		return
 	}
 
@@ -156,11 +138,7 @@ func (h *Handler) ResetBootstrap(ctx *gin.Context) {
 	}
 
 	if err := h.svc.ResetBootstrap(tenantID); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-			return
-		}
-		Fail(ctx, 409, err.Error())
+		FailErr(ctx, err)
 		return
 	}
 

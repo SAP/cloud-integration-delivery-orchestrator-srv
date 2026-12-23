@@ -22,7 +22,6 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 )
 
 // GetTmsExtension returns the TMS extension status overview for a tenant.
@@ -100,16 +99,7 @@ func (h *Handler) SelectTmsNode(ctx *gin.Context) {
 	}
 
 	if err := h.svc.SelectTmsNode(ctx.Request.Context(), tenantID, body.NodeId, body.NodeName); err != nil {
-		switch {
-		case errors.Is(err, gorm.ErrRecordNotFound):
-			Fail(ctx, 404, "tenant not found")
-		case errors.Is(err, service.ErrTmsDependencyUnavailable):
-			Fail(ctx, 502, err.Error())
-		case errors.Is(err, service.ErrTmsNodeAlreadyBound):
-			FailErr(ctx, err)
-		default:
-			Fail(ctx, 409, err.Error())
-		}
+		FailErr(ctx, err)
 		return
 	}
 
@@ -131,14 +121,7 @@ func (h *Handler) GetTmsExtensionRoutes(ctx *gin.Context) {
 
 	result, err := h.svc.GetCurrentNodeRoutes(ctx.Request.Context(), tenantID)
 	if err != nil {
-		switch {
-		case errors.Is(err, gorm.ErrRecordNotFound):
-			Fail(ctx, 404, "tenant not found")
-		case errors.Is(err, service.ErrNodeNotRegistered):
-			Fail(ctx, 400, err.Error())
-		default:
-			Fail(ctx, 500, err.Error())
-		}
+		FailErr(ctx, err)
 		return
 	}
 
@@ -167,11 +150,7 @@ func (h *Handler) PreviewTmsExtension(ctx *gin.Context) {
 
 	preview, err := h.svc.PreviewTmsExtension(ctx.Request.Context(), tenantID, body.CfToken)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-		} else {
-			Fail(ctx, 500, err.Error())
-		}
+		FailErr(ctx, err)
 		return
 	}
 
@@ -197,11 +176,7 @@ func (h *Handler) ApplyTmsExtension(ctx *gin.Context) {
 
 	jobID, err := h.svc.ApplyTmsExtension(ctx.Request.Context(), tenantID, body.CfToken)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-		} else {
-			Fail(ctx, 500, err.Error())
-		}
+		FailErr(ctx, err)
 		return
 	}
 
@@ -219,11 +194,7 @@ func (h *Handler) ResetTmsExtension(ctx *gin.Context) {
 	}
 
 	if err := h.svc.ResetTmsExtension(tenantID); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-		} else {
-			Fail(ctx, 409, err.Error())
-		}
+		FailErr(ctx, err)
 		return
 	}
 

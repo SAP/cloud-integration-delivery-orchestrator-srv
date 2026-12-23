@@ -14,9 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
@@ -50,13 +48,7 @@ func (m *handlerMockTmsProvider) Reconfigure(_ context.Context, destName string,
 // and a mock TMS provider that supports Reconfigure for Rule 4 tests.
 func newTestHandlerWithTms(t *testing.T) (*Handler, *gorm.DB) {
 	t.Helper()
-	dsn := "file:" + t.Name() + "?mode=memory&cache=private"
-	database, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
+	database := pgServer.NewDatabase(t)
 	if err := database.AutoMigrate(&db.CpiTenant{}, &db.CentralTmsContext{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

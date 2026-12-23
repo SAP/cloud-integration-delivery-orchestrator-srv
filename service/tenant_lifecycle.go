@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 
 	"gorm.io/gorm"
@@ -14,7 +15,7 @@ import (
 // ErrTransitionNotAllowed is returned by TransitionLifecycle when the
 // requested event is not a valid transition from the tenant's current state.
 // Callers can use errors.Is to distinguish this from infrastructure errors.
-var ErrTransitionNotAllowed = errors.New("transition not allowed")
+var ErrTransitionNotAllowed = errcode.NewConflict("TRANSITION_NOT_ALLOWED", "transition not allowed")
 
 // LifecycleEvent represents a trigger that causes a TenantLifecycleState transition.
 type LifecycleEvent string
@@ -107,6 +108,9 @@ func (s *Service) transitionLifecycleWithTx(tx *gorm.DB, tenantID uint, event Li
 	var tenant db.CpiTenant
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Select("id", "lifecycle_state").First(&tenant, tenantID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("TransitionLifecycle: %w (%d): %w", ErrTenantNotFound, tenantID, err)
+		}
 		return fmt.Errorf("TransitionLifecycle: fetch tenant %d: %w", tenantID, err)
 	}
 

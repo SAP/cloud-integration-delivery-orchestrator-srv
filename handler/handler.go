@@ -82,6 +82,8 @@ func FailErr(c *gin.Context, err error) {
 			status = http.StatusNotFound
 		case errcode.KindConflict:
 			status = http.StatusConflict
+		case errcode.KindUpstreamUnavailable:
+			status = http.StatusBadGateway
 		}
 		if st.Details != nil {
 			FailCodeErrors(c, status, st.Code, err.Error(), st.Details)

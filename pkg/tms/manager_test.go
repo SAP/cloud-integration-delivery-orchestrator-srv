@@ -3,20 +3,35 @@ package tms
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/internal/testpg"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
+
+var tmsPgServer *testpg.Server
+
+func TestMain(m *testing.M) {
+	var err error
+	tmsPgServer, err = testpg.Start()
+	if err != nil {
+		fmt.Printf("FATAL: %v\n", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	tmsPgServer.Stop()
+	os.Exit(code)
+}
 
 // tmsBackend is an httptest server that plays all three roles the Manager needs:
 // the Destination Service (GET subaccountDestinations/{name}), the OAuth token
@@ -71,11 +86,7 @@ func (b *tmsBackend) resolver(t *testing.T) *cf.DestinationServiceClient {
 
 func newTmsTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := "file:" + t.Name() + "?mode=memory&cache=private"
-	d, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("db: %v", err)
-	}
+	d := tmsPgServer.NewDatabase(t)
 	if err := d.AutoMigrate(&db.CentralTmsContext{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

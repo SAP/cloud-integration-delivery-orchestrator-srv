@@ -1,24 +1,17 @@
 package db
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 func setupTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := "file:" + t.Name() + "?mode=memory&cache=private"
-	database, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
+	database := pgServer.NewDatabase(t)
 	if err := database.AutoMigrate(&CpiTenant{}, &TenantBootstrapJob{}, &DataMigration{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -154,13 +147,7 @@ func TestRunDataMigrations_SkipsAlreadyApplied(t *testing.T) {
 // p0TmsStateBackfill steps 1–3 referenced the removed tms_node_registration_status
 // column, panicking on fresh environments.
 func TestRunDataMigrations_FreshDB(t *testing.T) {
-	dsn := "file:" + t.Name() + "?mode=memory&cache=private"
-	database, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
+	database := pgServer.NewDatabase(t)
 	// Only AutoMigrate — do NOT add legacy columns. This is what a fresh
 	// environment looks like.
 	if err := database.AutoMigrate(&CpiTenant{}, &TenantBootstrapJob{}, &DataMigration{}, &CentralTmsContext{}); err != nil {
@@ -172,13 +159,7 @@ func TestRunDataMigrations_FreshDB(t *testing.T) {
 }
 
 func TestP2DropLegacyTopologyColumns(t *testing.T) {
-	dsn := "file:" + t.Name() + "?mode=memory&cache=private"
-	database, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
+	database := pgServer.NewDatabase(t)
 	if err := database.AutoMigrate(
 		&CpiTenant{}, &DeliveryRule{}, &DeliveryRequest{}, &ArtifactTenantOperation{},
 		&TenantBootstrapJob{}, &DeliveryTopology{}, &DeliveryTopologyRevision{}, &DataMigration{},
@@ -313,5 +294,108 @@ func TestCpiTenant_IsTmsReady(t *testing.T) {
 				t.Errorf("IsTmsReady() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestP5DropLegacyBootstrapColumns verifies that p0_tms_state_backfill runs
+// BEFORE p5_drop_legacy_bootstrap_columns drops tms_node_registration_status,
+// all 4 orphan P0 columns are dropped cleanly, and repeat runs are idempotent.
+func TestP5DropLegacyBootstrapColumns(t *testing.T) {
+	database := pgServer.NewDatabase(t)
+	if err := database.AutoMigrate(&CpiTenant{}, &TenantBootstrapJob{}, &DataMigration{}, &DeliveryRule{}); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	for _, stmt := range []string{
+		`ALTER TABLE cpi_tenants ADD COLUMN central_tms_context_id INTEGER`,
+		`ALTER TABLE cpi_tenants ADD COLUMN tms_node_registration_status TEXT DEFAULT 'missing'`,
+		`ALTER TABLE tenant_bootstrap_jobs ADD COLUMN permission_findings TEXT`,
+		`ALTER TABLE tenant_bootstrap_jobs ADD COLUMN central_registration TEXT`,
+	} {
+		if err := database.Exec(stmt).Error; err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	tenant := CpiTenant{
+		Name:           "p5-legacy",
+		CfApiEndpoint:  "https://cf.example",
+		CfOrg:          "org-p5",
+		LifecycleState: lifecycle.TenantReady,
+	}
+	if err := database.Create(&tenant).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Exec(`UPDATE cpi_tenants SET tms_node_registration_status = 'ready' WHERE id = ?`, tenant.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Run full registry twice: p0 backfill must execute before p5 drops the columns.
+	for i := 0; i < 2; i++ {
+		if err := RunDataMigrations(database); err != nil {
+			t.Fatalf("RunDataMigrations run %d: %v", i+1, err)
+		}
+	}
+
+	var got CpiTenant
+	if err := database.First(&got, tenant.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.TmsExtensionState != lifecycle.TmsBootstrapped {
+		t.Fatalf("TmsExtensionState = %q, want %q (p0 backfill must run before p5 drop)", got.TmsExtensionState, lifecycle.TmsBootstrapped)
+	}
+
+	m := database.Migrator()
+	for _, col := range []string{"central_tms_context_id", "tms_node_registration_status"} {
+		if m.HasColumn(&CpiTenant{}, col) {
+			t.Errorf("cpi_tenants.%s should have been dropped", col)
+		}
+	}
+	for _, col := range []string{"permission_findings", "central_registration"} {
+		if m.HasColumn(&TenantBootstrapJob{}, col) {
+			t.Errorf("tenant_bootstrap_jobs.%s should have been dropped", col)
+		}
+	}
+}
+
+// TestRunDataMigrations_ConcurrentMultiInstance verifies P0 L7: multiple app
+// instances racing RunDataMigrations on startup serialize cleanly on real
+// PostgreSQL without primary-key collisions or DDL errors.
+func TestRunDataMigrations_ConcurrentMultiInstance(t *testing.T) {
+	database := pgServer.NewDatabase(t)
+	if err := database.AutoMigrate(&CpiTenant{}, &TenantBootstrapJob{}, &DataMigration{}, &DeliveryRule{}); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	for _, stmt := range []string{
+		`ALTER TABLE cpi_tenants ADD COLUMN tms_node_registration_status TEXT DEFAULT 'missing'`,
+		`ALTER TABLE tenant_bootstrap_jobs ADD COLUMN permission_findings TEXT`,
+	} {
+		if err := database.Exec(stmt).Error; err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	const instances = 6
+	errs := make([]error, instances)
+	var wg sync.WaitGroup
+	wg.Add(instances)
+	for i := 0; i < instances; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = RunDataMigrations(database)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("instance %d failed RunDataMigrations: %v", i, err)
+		}
+	}
+	var count int64
+	if err := database.Model(&DataMigration{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if int(count) != len(registry) {
+		t.Fatalf("DataMigration count = %d, want %d", count, len(registry))
 	}
 }

@@ -13,6 +13,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -28,11 +29,14 @@ import (
 func (s *Service) PreviewTmsExtension(ctx context.Context, tenantID uint, cfToken string) (*BootstrapPreview, error) {
 	var tenant db.CpiTenant
 	if err := s.DB.First(&tenant, tenantID).Error; err != nil {
-		return nil, fmt.Errorf("tenant %d not found: %w", tenantID, err)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w (%d): %w", ErrTenantNotFound, tenantID, err)
+		}
+		return nil, fmt.Errorf("fetch tenant %d: %w", tenantID, err)
 	}
 	inspector, err := newInspector(&tenant, cfToken)
 	if err != nil {
-		return nil, fmt.Errorf("tms preview: %w", err)
+		return nil, fmt.Errorf("tms preview: %w: %w", ErrBootstrapPreconditionFailed, err)
 	}
 	result, err := s.inspectTmsExtension(ctx, inspector, &tenant)
 	if err != nil {
@@ -51,13 +55,21 @@ func (s *Service) ApplyTmsExtension(ctx context.Context, tenantID uint, cfToken 
 	if err := s.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&tenant, tenantID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w (%d): %w", ErrTenantNotFound, tenantID, err)
+			}
 			return err
 		}
-		// Precondition: tenant must be onboarded.
-		// Covers: draft, configured (not yet onboarded),
-		// and readying (BASE bootstrap running — mutual exclusion).
+		// Check mutual exclusion before the general IsOnboarded() guard:
+		// LifecycleState == readying is also !IsOnboarded(), but it means a
+		// BASE bootstrap job is currently in flight (409 BOOTSTRAP_CONFLICT),
+		// whereas draft/configured means onboarding has not completed yet
+		// (409 TENANT_NOT_ONBOARDED).
+		if tenant.LifecycleState == lifecycle.TenantReadying {
+			return fmt.Errorf("%w: BASE bootstrap is running for tenant %d", ErrBootstrapConflict, tenantID)
+		}
 		if !tenant.IsOnboarded() {
-			return fmt.Errorf("tenant %d is not onboarded (LifecycleState=%s)", tenantID, tenant.LifecycleState)
+			return fmt.Errorf("%w: tenant %d (LifecycleState=%s)", ErrTenantNotOnboarded, tenantID, tenant.LifecycleState)
 		}
 		return s.transitionTmsWithTx(tx, tenantID, TmsEventApplyStarted)
 	}); err != nil {
@@ -68,7 +80,7 @@ func (s *Service) ApplyTmsExtension(ctx context.Context, tenantID uint, cfToken 
 	inspector, err := newInspector(&tenant, cfToken)
 	if err != nil {
 		s.failTmsPhase2(tenantID, lifecycle.ReasonInspectFailed)
-		return 0, fmt.Errorf("tms apply: build inspector: %w", err)
+		return 0, fmt.Errorf("tms apply: build inspector: %w: %w", ErrBootstrapPreconditionFailed, err)
 	}
 	result, err := s.inspectTmsExtension(ctx, inspector, &tenant)
 	if err != nil {
@@ -77,11 +89,11 @@ func (s *Service) ApplyTmsExtension(ctx context.Context, tenantID uint, cfToken 
 	}
 	if len(result.PermissionIssues) > 0 {
 		s.failTmsPhase2(tenantID, lifecycle.ReasonPermissionBlocked)
-		return 0, fmt.Errorf("tms apply: permission issues: %v", result.PermissionIssues)
+		return 0, fmt.Errorf("tms apply: %w: permission issues: %v", ErrBootstrapPreconditionFailed, result.PermissionIssues)
 	}
 	if len(result.WaitingUserAction) > 0 {
 		s.failTmsPhase2(tenantID, lifecycle.ReasonWaitingUserAction)
-		return 0, fmt.Errorf("tms apply: waiting user action: %v", result.WaitingUserAction)
+		return 0, fmt.Errorf("tms apply: %w: waiting user action: %v", ErrBootstrapPreconditionFailed, result.WaitingUserAction)
 	}
 
 	// Phase 3: Reset prereqs, create job, launch goroutine (§2.1.1 推论 4).

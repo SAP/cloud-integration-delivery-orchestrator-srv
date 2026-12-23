@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"strings"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/internal/testpg"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cas"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
@@ -19,55 +19,27 @@ import (
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tms"
 
 	"go.uber.org/zap"
-	"gorm.io/driver/postgres"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
-var testDB *gorm.DB
+var (
+	pgServer *testpg.Server
+	testDB   *gorm.DB
+)
 
 func TestMain(m *testing.M) {
-	var dialector gorm.Dialector
-	usingSQLite := false
-
-	if uri := os.Getenv("LOCAL_POSTGRES_URI"); uri != "" {
-		conn, err := sql.Open("pgx", uri)
-		if err != nil {
-			fmt.Printf("FATAL: failed to open postgres: %v\n", err)
-			os.Exit(1)
-		}
-		dialector = postgres.New(postgres.Config{Conn: conn})
-		fmt.Fprintln(os.Stderr, "INFO: using PostgreSQL for tests")
-	} else {
-		usingSQLite = true
-		dialector = sqlite.Open("file::memory:?cache=shared&_busy_timeout=5000")
-		fmt.Fprintln(os.Stderr, "INFO: using SQLite (in-memory) for tests")
+	var err error
+	pgServer, err = testpg.Start()
+	if err != nil {
+		fmt.Printf("FATAL: %v\n", err)
+		os.Exit(1)
 	}
 
-	var err error
-	testDB, err = gorm.Open(dialector, &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
+	testDB, err = pgServer.OpenDefault()
 	if err != nil {
+		pgServer.Stop()
 		fmt.Printf("FATAL: failed to initialize gorm: %v\n", err)
 		os.Exit(1)
-	}
-
-	sqlDB, err := testDB.DB()
-	if err != nil {
-		fmt.Printf("FATAL: failed to get sql.DB: %v\n", err)
-		os.Exit(1)
-	}
-	if usingSQLite {
-		// Coverage-instrumented tests make concurrent writes more likely to overlap.
-		// Keep SQLite on a single shared connection and wait briefly on locks so
-		// async service tests remain stable without changing production behavior.
-		sqlDB.SetMaxOpenConns(1)
-		if _, err := sqlDB.Exec("PRAGMA busy_timeout = 5000"); err != nil {
-			fmt.Printf("FATAL: failed to set sqlite busy_timeout: %v\n", err)
-			os.Exit(1)
-		}
 	}
 
 	if err := testDB.AutoMigrate(
@@ -85,11 +57,14 @@ func TestMain(m *testing.M) {
 		&db.DeliveryTopology{},
 		&db.DeliveryTopologyRevision{},
 	); err != nil {
+		pgServer.Stop()
 		fmt.Printf("FATAL: failed to migrate: %v\n", err)
 		os.Exit(1)
 	}
 
-	os.Exit(m.Run())
+	code := m.Run()
+	pgServer.Stop()
+	os.Exit(code)
 }
 
 // testServiceOpts holds optional dependencies for building a test Service.
@@ -669,8 +644,34 @@ func (m *mockCasClient) Authenticate(_ context.Context) error { return nil }
 // --- Additional Seed Helpers ---
 
 // seedDeliveryRequest creates a DR in the test DB, tracks it for cleanup, and returns it.
+// When SourceTenantID or DeliveryRuleID is omitted (0), a minimal backing tenant
+// and/or rule is created automatically so real PostgreSQL foreign-key constraints hold.
 func seedDeliveryRequest(t *testing.T, tc *testCleanup, dr db.DeliveryRequest) db.DeliveryRequest {
 	t.Helper()
+	if dr.SourceTenantID == 0 {
+		src := db.CpiTenant{
+			Name:          fmt.Sprintf("seed-src-%d", time.Now().UnixNano()),
+			CfApiEndpoint: "https://api.cf.test.local",
+			CfOrg:         fmt.Sprintf("seed-org-%d", time.Now().UnixNano()),
+		}
+		if err := testDB.Create(&src).Error; err != nil {
+			t.Fatalf("seedDeliveryRequest: create default source tenant: %v", err)
+		}
+		tc.trackTenant(src.ID)
+		dr.SourceTenantID = src.ID
+	}
+	if dr.DeliveryRuleID == 0 {
+		rule := db.DeliveryRule{
+			Name:           fmt.Sprintf("seed-rule-%d", time.Now().UnixNano()),
+			VersionPattern: "*.*.*",
+			Active:         true,
+		}
+		if err := testDB.Create(&rule).Error; err != nil {
+			t.Fatalf("seedDeliveryRequest: create default delivery rule: %v", err)
+		}
+		tc.trackRule(rule.ID)
+		dr.DeliveryRuleID = rule.ID
+	}
 	if err := testDB.Create(&dr).Error; err != nil {
 		t.Fatalf("seedDeliveryRequest failed: %v", err)
 	}

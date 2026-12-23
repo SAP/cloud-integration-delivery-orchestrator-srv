@@ -1,13 +1,23 @@
+// Package errcode defines the domain-to-HTTP error contract (APIError) and the
+// minimal set of cross-cutting machine-readable error codes shared with the
+// frontend error classifier (RFC 019).
 package errcode
+
+const (
+	InvalidInput        = "INVALID_INPUT"
+	UpstreamUnavailable = "GATEWAY_UNAVAILABLE"
+	Internal            = "BACKEND_ERROR"
+)
 
 // Kind classifies a domain error into transport-agnostic failure categories
 // mapped to HTTP status codes at the handler boundary.
 type Kind int
 
 const (
-	KindInvalid  Kind = iota // 400 Bad Request
-	KindNotFound             // 404 Not Found
-	KindConflict             // 409 Conflict
+	KindInvalid             Kind = iota // 400 Bad Request
+	KindNotFound                        // 404 Not Found
+	KindConflict                        // 409 Conflict
+	KindUpstreamUnavailable             // 502 Bad Gateway
 )
 
 // Status describes the machine-readable error metadata carried by an APIError.
@@ -49,4 +59,9 @@ func NewNotFound(code, message string) error {
 // NewConflict creates a 409-class domain error.
 func NewConflict(code, message string) error {
 	return &domainError{kind: KindConflict, code: code, message: message}
+}
+
+// NewUpstreamUnavailable creates a 502-class domain error for unreachable upstream dependencies.
+func NewUpstreamUnavailable(code, message string) error {
+	return &domainError{kind: KindUpstreamUnavailable, code: code, message: message}
 }

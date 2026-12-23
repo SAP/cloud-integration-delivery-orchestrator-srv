@@ -25,17 +25,17 @@ func (h *Handler) RuleCheck(c *gin.Context) {
 	}
 	dr, err := h.svc.QueryDrWithAssociations(req.DeliveryRequestID)
 	if err != nil {
-		Fail(c, 500, err.Error())
+		FailErr(c, err)
 		return
 	}
 	rule, err := h.svc.GetDeliveryRuleWithAcc(dr.DeliveryRuleID)
 	if err != nil {
-		Fail(c, 500, err.Error())
+		FailErr(c, err)
 		return
 	}
 	targetTenants, err := h.svc.ResolvedTopologyTenants(c.Request.Context(), dr.ResolvedTopology, false)
 	if err != nil {
-		Fail(c, 500, err.Error())
+		FailErr(c, err)
 		return
 	}
 	for i := range req.Ops {
@@ -167,7 +167,7 @@ func (h *Handler) GetDeliveryRule(ctx *gin.Context) {
 	}
 	rule, err := h.svc.GetDeliveryRuleWithAcc(uint(id))
 	if err != nil {
-		Fail(ctx, 500, err.Error())
+		FailErr(ctx, err)
 		return
 	}
 	OK(ctx, rule)

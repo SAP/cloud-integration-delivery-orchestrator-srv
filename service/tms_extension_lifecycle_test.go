@@ -15,9 +15,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // TestTmsTransitions_AllValidEdges verifies every edge in the allowedTmsTransitions table.
@@ -191,22 +189,7 @@ func newTestSvc(t *testing.T) (*Service, *gorm.DB) {
 
 func newTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := "file:" + t.Name() + "?mode=memory&cache=private"
-	database, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	// Pin to a single connection: a private in-memory SQLite database lives on its
-	// connection, so a multi-connection pool would let one goroutine migrate the
-	// schema while another sees an empty database. One connection keeps every
-	// access (including concurrent goroutines in invariant tests) on the same DB;
-	// it also serialises writes, matching production FOR UPDATE semantics closely
-	// enough for these tests.
-	if sqlDB, err := database.DB(); err == nil {
-		sqlDB.SetMaxOpenConns(1)
-	}
+	database := pgServer.NewDatabase(t)
 	if err := database.AutoMigrate(&db.CpiTenant{}, &db.TenantBootstrapJob{}, &db.CentralTmsContext{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

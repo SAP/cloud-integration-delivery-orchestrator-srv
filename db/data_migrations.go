@@ -8,6 +8,7 @@ import (
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // DataMigration tracks which one-time data migrations have been applied.
@@ -27,29 +28,51 @@ var registry = []migrationEntry{
 	{"p0_tms_state_backfill", p0TmsStateBackfill},
 	{"p0_job_layer_backfill", p0JobLayerBackfill},
 	{"p2_drop_legacy_topology_columns", p2DropLegacyTopologyColumns},
+	{"p5_drop_legacy_bootstrap_columns", p5DropLegacyBootstrapColumns},
 }
 
 // RunDataMigrations executes any pending data migrations.
 // Must be called after AutoMigrate has created/updated all tables.
+//
+// Multi-instance safe (RFC 032 P0 L7 / P5): on PostgreSQL each migration
+// serializes via pg_advisory_xact_lock and re-checks the DataMigration row
+// inside the transaction; the insert also uses ON CONFLICT DO NOTHING so
+// concurrent startups never collide on the primary key.
 func RunDataMigrations(db *gorm.DB) error {
 	for _, m := range registry {
 		var existing DataMigration
 		if err := db.Where("name = ?", m.Name).First(&existing).Error; err == nil {
 			continue // already applied
 		}
-		env.Logger().Infow("running data migration", "name", m.Name)
+		applied := false
 		if err := db.Transaction(func(tx *gorm.DB) error {
+			if tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext(?))`, "data_migration:"+m.Name).Error; err != nil {
+					return err
+				}
+			}
+			var recheck DataMigration
+			if err := tx.Where("name = ?", m.Name).First(&recheck).Error; err == nil {
+				return nil // applied by another instance while waiting for lock
+			}
+			env.Logger().Infow("running data migration", "name", m.Name)
 			if err := m.Fn(tx); err != nil {
 				return err
 			}
-			return tx.Create(&DataMigration{
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&DataMigration{
 				Name:      m.Name,
 				AppliedAt: time.Now(),
-			}).Error
+			}).Error; err != nil {
+				return err
+			}
+			applied = true
+			return nil
 		}); err != nil {
 			return fmt.Errorf("data migration %q failed: %w", m.Name, err)
 		}
-		env.Logger().Infow("data migration applied", "name", m.Name)
+		if applied {
+			env.Logger().Infow("data migration applied", "name", m.Name)
+		}
 	}
 	return nil
 }
@@ -160,6 +183,33 @@ func p2DropLegacyTopologyColumns(tx *gorm.DB) error {
 	if m.HasTable(&CpiTenant{}) && m.HasColumn(&CpiTenant{}, "group") {
 		if err := tx.Exec(`ALTER TABLE "cpi_tenants" DROP COLUMN "group"`).Error; err != nil {
 			return fmt.Errorf("drop cpi_tenants.group: %w", err)
+		}
+	}
+	return nil
+}
+
+// p5DropLegacyBootstrapColumns removes orphan P0 bootstrap columns that are no
+// longer declared on CpiTenant or TenantBootstrapJob (RFC 032 P5).
+// Must run after p0_tms_state_backfill (which reads tms_node_registration_status).
+// Idempotent and safe on fresh databases where those columns never existed.
+func p5DropLegacyBootstrapColumns(tx *gorm.DB) error {
+	m := tx.Migrator()
+	if m.HasTable(&CpiTenant{}) {
+		for _, col := range []string{"central_tms_context_id", "tms_node_registration_status"} {
+			if m.HasColumn(&CpiTenant{}, col) {
+				if err := tx.Exec(fmt.Sprintf(`ALTER TABLE "cpi_tenants" DROP COLUMN %q`, col)).Error; err != nil {
+					return fmt.Errorf("drop cpi_tenants.%s: %w", col, err)
+				}
+			}
+		}
+	}
+	if m.HasTable(&TenantBootstrapJob{}) {
+		for _, col := range []string{"permission_findings", "central_registration"} {
+			if m.HasColumn(&TenantBootstrapJob{}, col) {
+				if err := tx.Exec(fmt.Sprintf(`ALTER TABLE "tenant_bootstrap_jobs" DROP COLUMN %q`, col)).Error; err != nil {
+					return fmt.Errorf("drop tenant_bootstrap_jobs.%s: %w", col, err)
+				}
+			}
 		}
 	}
 	return nil

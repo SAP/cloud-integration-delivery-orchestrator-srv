@@ -259,7 +259,7 @@ func (h *Handler) GetDeliveryRequest(c *gin.Context) {
 	}
 	dr, err := h.svc.QueryDrWithAssociations(uint(drID))
 	if err != nil {
-		Fail(c, http.StatusInternalServerError, err.Error())
+		FailErr(c, err)
 		return
 	}
 	OK(c, dr)

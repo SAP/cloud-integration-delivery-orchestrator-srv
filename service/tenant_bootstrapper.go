@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -25,12 +26,15 @@ import (
 func (s *Service) PreviewBootstrap(ctx context.Context, tenantID uint, cfToken string) (*BootstrapPreview, error) {
 	var tenant db.CpiTenant
 	if err := s.DB.First(&tenant, tenantID).Error; err != nil {
-		return nil, fmt.Errorf("tenant %d not found: %w", tenantID, err)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w (%d): %w", ErrTenantNotFound, tenantID, err)
+		}
+		return nil, fmt.Errorf("fetch tenant %d: %w", tenantID, err)
 	}
 
 	inspector, err := newInspector(&tenant, cfToken)
 	if err != nil {
-		return nil, fmt.Errorf("preview: %w", err)
+		return nil, fmt.Errorf("preview: %w: %w", ErrBootstrapPreconditionFailed, err)
 	}
 
 	result, err := inspector.InspectCfSubaccount(ctx, &tenant)
@@ -63,10 +67,13 @@ func (s *Service) ApplyBootstrap(ctx context.Context, tenantID uint, cfToken str
 	if err := s.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&tenant, tenantID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w (%d): %w", ErrTenantNotFound, tenantID, err)
+			}
 			return err
 		}
 		if tenant.TmsExtensionState == lifecycle.TmsBootstrapping {
-			return fmt.Errorf("TMS extension bootstrap is running; only one bootstrap job at a time")
+			return fmt.Errorf("%w: TMS extension bootstrap is running; only one bootstrap job at a time", ErrBootstrapConflict)
 		}
 		return s.transitionLifecycleWithTx(tx, tenantID, EventBootstrapStarted)
 	}); err != nil {
@@ -79,7 +86,7 @@ func (s *Service) ApplyBootstrap(ctx context.Context, tenantID uint, cfToken str
 	inspector, err := newInspector(&tenant, cfToken)
 	if err != nil {
 		s.failPhase2(tenantID, lifecycle.ReasonInspectFailed)
-		return 0, fmt.Errorf("apply: build inspector: %w", err)
+		return 0, fmt.Errorf("apply: build inspector: %w: %w", ErrBootstrapPreconditionFailed, err)
 	}
 	result, err := inspector.InspectCfSubaccount(ctx, &tenant)
 	if err != nil {
@@ -88,11 +95,11 @@ func (s *Service) ApplyBootstrap(ctx context.Context, tenantID uint, cfToken str
 	}
 	if len(result.PermissionIssues) > 0 {
 		s.failPhase2(tenantID, lifecycle.ReasonPermissionBlocked)
-		return 0, fmt.Errorf("apply: permission issues: %v", result.PermissionIssues)
+		return 0, fmt.Errorf("apply: %w: permission issues: %v", ErrBootstrapPreconditionFailed, result.PermissionIssues)
 	}
 	if len(result.WaitingUserAction) > 0 {
 		s.failPhase2(tenantID, lifecycle.ReasonWaitingUserAction)
-		return 0, fmt.Errorf("apply: waiting user action: %v", result.WaitingUserAction)
+		return 0, fmt.Errorf("apply: %w: waiting user action: %v", ErrBootstrapPreconditionFailed, result.WaitingUserAction)
 	}
 
 	// ── Phase 3: Reset prereqs, create job row, and launch goroutine ─────────
@@ -128,6 +135,9 @@ func (s *Service) GetBootstrapStatus(tenantID uint) (*db.TenantBootstrapJob, err
 		Order("created_at DESC").
 		First(&job).Error
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("bootstrap status: %w: %w", ErrBootstrapJobNotFound, err)
+		}
 		return nil, fmt.Errorf("bootstrap status: %w", err)
 	}
 	return &job, nil

@@ -3,20 +3,35 @@ package cas
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/internal/testpg"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/env"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
+
+var casPgServer *testpg.Server
+
+func TestMain(m *testing.M) {
+	var err error
+	casPgServer, err = testpg.Start()
+	if err != nil {
+		fmt.Printf("FATAL: %v\n", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	casPgServer.Stop()
+	os.Exit(code)
+}
 
 func TestNewManager_InitializesClientCache(t *testing.T) {
 	manager := NewManager(nil, nil)
@@ -128,15 +143,7 @@ func TestManagerGet_InvalidateDuringBuild_NoStaleCache(t *testing.T) {
 
 func newCasManagerTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	d, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=private"), &gorm.Config{
-		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("db: %v", err)
-	}
-	if sqlDB, err := d.DB(); err == nil {
-		sqlDB.SetMaxOpenConns(1)
-	}
+	d := casPgServer.NewDatabase(t)
 	if err := d.AutoMigrate(&db.CpiTenant{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

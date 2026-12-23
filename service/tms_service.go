@@ -16,6 +16,7 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 
 	"gorm.io/gorm"
@@ -24,7 +25,7 @@ import (
 
 // ErrTmsBootstrapInProgress is returned by UpsertCentralTmsContext when one or
 // more tenants have TMS extension bootstrap running.
-var ErrTmsBootstrapInProgress = errors.New("TMS extension bootstrap is in progress")
+var ErrTmsBootstrapInProgress = errcode.NewConflict("TMS_BOOTSTRAP_IN_PROGRESS", "TMS extension bootstrap is in progress")
 
 // singletonTmsContextID pins the CentralTmsContext to a single row. The config
 // is a singleton by convention; using a fixed primary key lets the database
@@ -36,7 +37,7 @@ const singletonTmsContextID = 1
 // Central TMS configuration version between the time this call read the version
 // and the time it committed (optimistic concurrency conflict). The caller should
 // reload and retry. Handlers map this to 409.
-var ErrTmsConfigConflict = errors.New("central TMS configuration changed concurrently")
+var ErrTmsConfigConflict = errcode.NewConflict("TMS_CONFIG_CONFLICT", "central TMS configuration changed concurrently")
 
 // UpsertCentralTmsContextResult holds the saved context and how many tenants
 // were invalidated by Rule 4.

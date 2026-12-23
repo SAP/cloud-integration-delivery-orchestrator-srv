@@ -4,18 +4,33 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/internal/testpg"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
+
+var cpiPgServer *testpg.Server
+
+func TestMain(m *testing.M) {
+	var err error
+	cpiPgServer, err = testpg.Start()
+	if err != nil {
+		fmt.Printf("FATAL: %v\n", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	cpiPgServer.Stop()
+	os.Exit(code)
+}
 
 // If Invalidate runs while Get is building a client off-lock, the built client
 // must NOT be cached (§5.3): a later Get rebuilds against the current binding.
@@ -202,15 +217,7 @@ func TestManagerGet_MissingOAuthCredentials(t *testing.T) {
 
 func newManagerTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	d, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=private"), &gorm.Config{
-		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
-	})
-	if err != nil {
-		t.Fatalf("db: %v", err)
-	}
-	if sqlDB, err := d.DB(); err == nil {
-		sqlDB.SetMaxOpenConns(1)
-	}
+	d := cpiPgServer.NewDatabase(t)
 	if err := d.AutoMigrate(&db.CpiTenant{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

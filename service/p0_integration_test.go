@@ -176,21 +176,19 @@ func TestSelectTmsNode_RejectsInvalidNode(t *testing.T) {
 }
 
 // L20 (concurrency invariant): SelectTmsNode and UpsertCentralTmsContext run
-// concurrently against the same DB. The invariant asserted here is the absence
-// of a stale write — SelectTmsNode must never fail its version check yet leave
-// node 200 persisted. No production test hooks: the race is driven by real
-// concurrent calls and we assert the invariant, not a specific interleaving.
-//
-// NOTE ON COVERAGE: under the in-memory SQLite test DB the two transactions are
-// serialised on a single connection (clause.Locking is ignored), so the stale
-// write this guards against can rarely be *produced* here — this test mainly
-// proves the code paths compose without deadlock or logic error. The real
-// FOR UPDATE row-lock behaviour is exercised against Postgres (LOCAL_POSTGRES_URI);
-// the version-comparison decision itself is covered deterministically by
-// TestTmsConfigChanged.
+// concurrently against the same real PostgreSQL DB (internal/testpg), exercising
+// genuine SELECT ... FOR UPDATE row-lock serialization. The invariant asserted
+// here is the absence of a stale write — SelectTmsNode must never fail its
+// version check yet leave node 200 persisted. No production test hooks: the race
+// is driven by real concurrent calls and we assert the invariant, not a specific
+// interleaving. The version-comparison decision itself is also covered
+// deterministically by TestTmsConfigChanged.
 func TestSelectTmsNode_ConcurrentReconfigure_Invariant(t *testing.T) {
+	database := newTestDB(t)
 	for i := 0; i < 50; i++ {
-		database := newTestDB(t)
+		if err := database.Exec(`TRUNCATE TABLE cpi_tenants, central_tms_contexts RESTART IDENTITY CASCADE`).Error; err != nil {
+			t.Fatalf("truncate: %v", err)
+		}
 		seedCentralTmsGen(t, database, 1)
 		mock := &mockTMSClient{
 			nodes:        []db.TransportNode{{ID: 200, Name: "new-node"}},
@@ -243,8 +241,11 @@ func TestSelectTmsNode_ConcurrentReconfigure_Invariant(t *testing.T) {
 // iterations the invariant holds: exactly one wins, generation ends at the
 // seeded value + (number of successes), and no update is silently lost.
 func TestUpsertCentralTms_ConcurrentReconfigure_Invariant(t *testing.T) {
+	database := newTestDB(t)
 	for i := 0; i < 50; i++ {
-		database := newTestDB(t)
+		if err := database.Exec(`TRUNCATE TABLE cpi_tenants, central_tms_contexts RESTART IDENTITY CASCADE`).Error; err != nil {
+			t.Fatalf("truncate: %v", err)
+		}
 		seedCentralTmsGen(t, database, 1)
 		mock := &mockTMSClient{nodes: []db.TransportNode{{ID: 1, Name: "N1"}}}
 		svc := &Service{DB: database, TMS: &mockTmsProvider{client: mock, db: database}}
@@ -302,8 +303,11 @@ func TestUpsertCentralTms_ConcurrentReconfigure_Invariant(t *testing.T) {
 // row instead of erroring. Either way the single-row invariant holds, which is
 // what this test pins; the "exactly one success" half is a Postgres property.
 func TestUpsertCentralTms_ConcurrentFirstTime_SingleRow(t *testing.T) {
+	database := newTestDB(t)
 	for i := 0; i < 50; i++ {
-		database := newTestDB(t) // empty: no CentralTmsContext seeded
+		if err := database.Exec(`TRUNCATE TABLE cpi_tenants, central_tms_contexts RESTART IDENTITY CASCADE`).Error; err != nil {
+			t.Fatalf("truncate: %v", err)
+		}
 		mock := &mockTMSClient{nodes: []db.TransportNode{{ID: 1, Name: "N1"}}}
 		svc := &Service{DB: database, TMS: &mockTmsProvider{client: mock, db: database}}
 

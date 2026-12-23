@@ -160,12 +160,12 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 	sourceTenant := dr.SourceTenant
 	rule, err := s.GetDeliveryRuleWithAcc(dr.DeliveryRuleID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get delivery rule %d: %s", dr.DeliveryRuleID, err)
+		return nil, fmt.Errorf("failed to get delivery rule %d: %w", dr.DeliveryRuleID, err)
 	}
 
 	resolvedTenants, err := s.ResolvedTopologyTenants(ctx, dr.ResolvedTopology, true)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load resolved topology tenants for delivery request %d: %s", drID, err)
+		return nil, fmt.Errorf("failed to load resolved topology tenants for delivery request %d: %w", drID, err)
 	}
 
 	// Perform all network validation outside the DB transaction (P2 Decision 6).

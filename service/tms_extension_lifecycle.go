@@ -26,17 +26,40 @@ import (
 
 // ErrTmsTransitionNotAllowed is returned when the requested TMS event
 // is not a valid transition from the tenant's current TmsState.
-var ErrTmsTransitionNotAllowed = errors.New("TMS transition not allowed")
+var ErrTmsTransitionNotAllowed = errcode.NewConflict("TMS_TRANSITION_NOT_ALLOWED", "TMS transition not allowed")
 
 // ErrTmsDependencyUnavailable indicates the TMS system cannot be reached — the
 // manager is nil, cold-load failed, or GetNodes returned a network/auth error.
 // Handler maps this to 502, not 409.
-var ErrTmsDependencyUnavailable = errors.New("TMS dependency unavailable")
+var ErrTmsDependencyUnavailable = errcode.NewUpstreamUnavailable(errcode.UpstreamUnavailable, "TMS dependency unavailable")
 
 // ErrTmsNodeAlreadyBound is returned when SelectTmsNode attempts to bind a cTMS
 // node that is already bound to another active CpiTenant. Each cTMS node targets
 // one CPI tenant destination (URL + credentials), so binding must be 1:1.
 var ErrTmsNodeAlreadyBound = errcode.NewConflict("TMS_NODE_ALREADY_BOUND", "TMS node is already bound to another tenant")
+
+// ErrTmsNodeNotFound is returned when the requested node does not exist in the
+// current Central TMS system (e.g. stale UI node list after reconfigure).
+var ErrTmsNodeNotFound = errcode.NewConflict("TMS_NODE_NOT_FOUND", "TMS node not found in current TMS system")
+
+// ErrTenantInDraft is returned when an operation requires CF identity to be
+// configured first (LifecycleState != draft).
+var ErrTenantInDraft = errcode.NewConflict("TENANT_IN_DRAFT", "tenant is in draft state")
+
+// ErrTenantNotOnboarded is returned when a TMS extension operation requires
+// completed BASE bootstrap (LifecycleState == ready).
+var ErrTenantNotOnboarded = errcode.NewConflict("TENANT_NOT_ONBOARDED", "tenant is not onboarded")
+
+// ErrBootstrapConflict is returned when a bootstrap operation cannot start
+// because another bootstrap job (BASE or TMS) is already running.
+var ErrBootstrapConflict = errcode.NewConflict("BOOTSTRAP_CONFLICT", "another bootstrap job is already running")
+
+// ErrBootstrapPreconditionFailed is returned when synchronous bootstrap
+// inspection finds missing permissions, user-action items, or invalid input.
+var ErrBootstrapPreconditionFailed = errcode.NewInvalid("BOOTSTRAP_PRECONDITION_FAILED", "bootstrap precondition not met")
+
+// ErrBootstrapJobNotFound is returned when no bootstrap job exists for a tenant.
+var ErrBootstrapJobNotFound = errcode.NewNotFound("BOOTSTRAP_JOB_NOT_FOUND", "no bootstrap job found for tenant")
 
 // TmsEvent represents a trigger that causes a TmsExtensionState transition.
 type TmsEvent string
@@ -146,7 +169,7 @@ func (s *Service) SelectTmsNode(ctx context.Context, tenantID uint, nodeID uint,
 		}
 	}
 	if !found {
-		return fmt.Errorf("SelectTmsNode: node %d (%q) not found in current TMS system", nodeID, nodeName)
+		return fmt.Errorf("SelectTmsNode: %w: node %d (%q)", ErrTmsNodeNotFound, nodeID, nodeName)
 	}
 
 	return s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -159,7 +182,7 @@ func (s *Service) SelectTmsNode(ctx context.Context, tenantID uint, nodeID uint,
 			return fmt.Errorf("SelectTmsNode: lock central TMS version: %w", err)
 		}
 		if tmsConfigChanged(genBefore, cfgNow.Generation) {
-			return fmt.Errorf("SelectTmsNode: Central TMS was reconfigured during node selection; re-select the node")
+			return fmt.Errorf("SelectTmsNode: %w: Central TMS was reconfigured during node selection; re-select the node", ErrTmsConfigConflict)
 		}
 		// Draft check under lock — transitionTmsWithTx reads lifecycle_state
 		// but does not enforce the LifecycleState ≠ draft precondition.
@@ -167,6 +190,9 @@ func (s *Service) SelectTmsNode(ctx context.Context, tenantID uint, nodeID uint,
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Select("id", "lifecycle_state").
 			First(&tenant, tenantID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("SelectTmsNode: %w (%d): %w", ErrTenantNotFound, tenantID, err)
+			}
 			return fmt.Errorf("SelectTmsNode: fetch tenant %d: %w", tenantID, err)
 		}
 		// Reject draft: CF identity not yet configured. We intentionally check
@@ -175,7 +201,7 @@ func (s *Service) SelectTmsNode(ctx context.Context, tenantID uint, nodeID uint,
 		// TMS node while BASE bootstrap is pending. The IsOnboarded() gate is at
 		// ApplyTmsExtension, not here.
 		if tenant.LifecycleState == lifecycle.TenantDraft {
-			return fmt.Errorf("SelectTmsNode: tenant %d is in draft state — complete CF Connection first", tenantID)
+			return fmt.Errorf("SelectTmsNode: %w: tenant %d — complete CF Connection first", ErrTenantInDraft, tenantID)
 		}
 		// Enforce 1:1 cTMS node <-> active CpiTenant binding. Because cfgNow is
 		// already locked FOR UPDATE above, concurrent SelectTmsNode calls are
@@ -239,6 +265,9 @@ func (s *Service) transitionTmsWithTx(tx *gorm.DB, tenantID uint, event TmsEvent
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Select("id", "lifecycle_state", "tms_extension_state").
 		First(&tenant, tenantID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("transitionTmsWithTx: %w (%d): %w", ErrTenantNotFound, tenantID, err)
+		}
 		return fmt.Errorf("transitionTmsWithTx: fetch tenant %d: %w", tenantID, err)
 	}
 
@@ -266,7 +295,7 @@ func (s *Service) transitionTmsWithTx(tx *gorm.DB, tenantID uint, event TmsEvent
 
 // ErrNodeNotRegistered is returned by GetCurrentNodeRoutes when no TMS node
 // has been registered for the tenant yet (TmsSourceNodeID == 0).
-var ErrNodeNotRegistered = fmt.Errorf("routes can only be queried after a TMS node has been registered")
+var ErrNodeNotRegistered = errcode.NewInvalid("TMS_NODE_NOT_REGISTERED", "routes can only be queried after a TMS node has been registered")
 
 // ErrRoutesNotConfigured is returned when the Route list fetched from TMS is empty.
 var ErrRoutesNotConfigured = fmt.Errorf("routes not configured: no routes found for this source node")
@@ -285,6 +314,9 @@ func (s *Service) GetCurrentNodeRoutes(ctx context.Context, tenantID uint) (*Get
 	var tenant db.CpiTenant
 	if err := s.DB.Select("id", "tms_source_node_id", "tms_source_node_name").
 		First(&tenant, tenantID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("GetCurrentNodeRoutes: %w (%d): %w", ErrTenantNotFound, tenantID, err)
+		}
 		return nil, err
 	}
 	if tenant.TmsSourceNodeID == 0 {
