@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/cloudfoundry-community/go-cfenv"
 	cpiotel "github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/otel"
+	"github.com/cloudfoundry-community/go-cfenv"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
