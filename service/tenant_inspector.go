@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
@@ -133,7 +134,9 @@ type InspectionResult struct {
 	//
 	// Space-related codes set by checkSpaceContext:
 	//   CF_SPACE_NOT_FOUND      — the CfSpace GUID does not resolve to any space;
-	//                             operator must correct the GUID in the tenant record.
+	//                             operator must delete and recreate the tenant with the valid GUID.
+	//   CF_SPACE_ORG_MISMATCH   — the resolved CF space belongs to a different CF org
+	//                             than the declared tenant.CfOrg.
 	//   CF_TOKEN_UNAUTHORIZED   — the cfToken is expired or invalid;
 	//                             operator must re-authenticate and retry.
 	WaitingUserAction []string `json:"waitingUserAction"`
@@ -187,6 +190,9 @@ func (i *TenantInspector) InspectCfSubaccount(ctx context.Context, tenant *db.Cp
 	// ── CHECK_SPACE_CONTEXT ──────────────────────────────────────────────────
 	if err := i.checkSpaceContext(ctx, tenant, result); err != nil {
 		return result, fmt.Errorf("inspector: %s: %w", StepCheckSpaceContext, err)
+	}
+	if len(result.WaitingUserAction) > 0 {
+		return result, nil
 	}
 	if !result.SpaceAccessible {
 		result.WaitingUserAction = append(result.WaitingUserAction, "CF_SPACE_NOT_ACCESSIBLE")
@@ -247,6 +253,13 @@ func (i *TenantInspector) checkSpaceContext(ctx context.Context, tenant *db.CpiT
 
 	if space.Relationships.Organization != nil && space.Relationships.Organization.Data != nil {
 		result.OrgGUID = space.Relationships.Organization.Data.GUID
+	}
+
+	// RFC 032 P7 Decision 3 (Q5): verify the declared CF space belongs to the
+	// declared CF org before allowing bootstrap to proceed.
+	if tenant.CfOrg != "" && !strings.EqualFold(result.OrgGUID, tenant.CfOrg) {
+		result.WaitingUserAction = append(result.WaitingUserAction, "CF_SPACE_ORG_MISMATCH")
+		return nil
 	}
 
 	// Verify operator permission.

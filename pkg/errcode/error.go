@@ -15,6 +15,7 @@ type Kind int
 
 const (
 	KindInvalid             Kind = iota // 400 Bad Request
+	KindForbidden                       // 403 Forbidden
 	KindNotFound                        // 404 Not Found
 	KindConflict                        // 409 Conflict
 	KindUpstreamUnavailable             // 502 Bad Gateway
@@ -51,6 +52,11 @@ func NewInvalid(code, message string) error {
 	return &domainError{kind: KindInvalid, code: code, message: message}
 }
 
+// NewForbidden creates a 403-class domain error.
+func NewForbidden(code, message string) error {
+	return &domainError{kind: KindForbidden, code: code, message: message}
+}
+
 // NewNotFound creates a 404-class domain error.
 func NewNotFound(code, message string) error {
 	return &domainError{kind: KindNotFound, code: code, message: message}
@@ -64,4 +70,52 @@ func NewConflict(code, message string) error {
 // NewUpstreamUnavailable creates a 502-class domain error for unreachable upstream dependencies.
 func NewUpstreamUnavailable(code, message string) error {
 	return &domainError{kind: KindUpstreamUnavailable, code: code, message: message}
+}
+
+type detailedError struct {
+	err     error
+	status  Status
+	message string
+}
+
+func (e *detailedError) Error() string {
+	if e.message != "" {
+		return e.message
+	}
+	return e.err.Error()
+}
+
+func (e *detailedError) Unwrap() error { return e.err }
+
+func (e *detailedError) APIStatus() Status { return e.status }
+
+// WithDetails wraps an APIError with structured Details (e.g. a dry-run preview
+// payload) while preserving errors.Is matching on the wrapped sentinel.
+func WithDetails(err error, details any) error {
+	var apiErr APIError
+	if err == nil {
+		return nil
+	}
+	var st Status
+	if asAPIError(err, &apiErr) {
+		st = apiErr.APIStatus()
+	}
+	st.Details = details
+	return &detailedError{err: err, status: st}
+}
+
+func asAPIError(err error, target *APIError) bool {
+	for err != nil {
+		if ae, ok := err.(APIError); ok {
+			*target = ae
+			return true
+		}
+		type unwrapper interface{ Unwrap() error }
+		u, ok := err.(unwrapper)
+		if !ok {
+			return false
+		}
+		err = u.Unwrap()
+	}
+	return false
 }

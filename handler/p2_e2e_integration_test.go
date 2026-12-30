@@ -177,7 +177,10 @@ func newP2E2ERouter(t *testing.T) (*gin.Engine, *gorm.DB, *e2eTmsClient) {
 		if user == "" {
 			user = "alice"
 		}
-		claim := db.UaaClaims{UserID: user}
+		claim := db.UaaClaims{
+			UserID: user,
+			Scope:  strings.Split(c.GetHeader("X-Test-Scopes"), ","),
+		}
 		claim.Subject = user
 		c.Set("uaa_claim", claim)
 	})
@@ -215,9 +218,13 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 
 	// Seed CPI tenants: hotfix (source), ctest, prod-01 (env=prod), prod-02 (unlabeled initially),
 	// prod-03 (no route, unlabeled initially), and direct-only (not in any TMS topology).
+	seedSeq := 0
 	seed := func(name string, nodeID uint, nodeName string, labels map[string]string) db.CpiTenant {
+		seedSeq++
 		tn := db.CpiTenant{
-			Name: name, CfApiEndpoint: "https://api.cf.example", CfOrg: name,
+			Name: name, Revision: 1, CfApiEndpoint: "https://api.cf.example",
+			CfOrg:             fmt.Sprintf("11111111-1111-1111-1111-%012d", seedSeq),
+			CfSpace:           fmt.Sprintf("22222222-2222-2222-2222-%012d", seedSeq),
 			LifecycleState:    lifecycle.TenantReady,
 			TmsExtensionState: lifecycle.TmsBootstrapped,
 			TmsSourceNodeID:   nodeID,
@@ -240,7 +247,7 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	tDirect := seed("e2e-direct-only", 0, "", nil)
 
 	// ── Scenario 1 & 11: Historical DR preserved, unbound rule rejects DR creation ──
-	unboundRule := db.DeliveryRule{Name: "2602_hotfix", VersionPattern: "*", Active: true}
+	unboundRule := db.DeliveryRule{Name: "2602-hotfix", Revision: 1, VersionPattern: "*", Active: true}
 	database.Create(&unboundRule)
 	histDR := db.DeliveryRequest{
 		Name: "historical-dr", DeliveryRuleID: unboundRule.ID, SourceTenantID: tHotfix.ID,
@@ -277,22 +284,23 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &topoAResp)
 	topoAID := topoAResp.Data.Result.TopologyID
 
-	// Bind 2602_hotfix to topo-a.
-	w = e2eCall(r, "alice", "POST", "/api/v1/deliveryRule", "application/json",
-		fmt.Sprintf(`{"ID":%d,"Name":"2602_hotfix","VersionPattern":"*","TopologyID":%d,"Active":true}`, unboundRule.ID, topoAID))
+	// Bind 2602-hotfix to topo-a via declarative PUT /:name.
+	w = e2eCall(r, "alice", "PUT", "/api/v1/deliveryRule/2602-hotfix?baseRevision=1", "application/json",
+		`{"schemaVersion":1,"kind":"DeliveryRule","name":"2602-hotfix","topology":"topo-a","versionPattern":"*","active":true}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("bind rule: %d %s", w.Code, w.Body.String())
 	}
 
-	// ── Scenario 10: Tenant TMS requirement (GET /cpiTenant/:id/topologies) ──
-	w = e2eCall(r, "alice", "GET", fmt.Sprintf("/api/v1/cpiTenant/%d/topologies", tProd1.ID), "", "")
+	// ── Scenario 10: Tenant TMS requirement (GET /cpiTenant/:name/topologies) ──
+	w = e2eCall(r, "alice", "GET", "/api/v1/cpiTenant/e2e-prod-01/topologies", "", "")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"transportMode":"TMS"`) || !strings.Contains(w.Body.String(), `"topology":"topo-a"`) {
 		t.Fatalf("Scenario 10: expected TMS membership for e2e-prod-01, got %d %s", w.Code, w.Body.String())
 	}
-	w = e2eCall(r, "alice", "GET", fmt.Sprintf("/api/v1/cpiTenant/%d/topologies", tDirect.ID), "", "")
+	w = e2eCall(r, "alice", "GET", "/api/v1/cpiTenant/e2e-direct-only/topologies", "", "")
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"transportMode":"TMS"`) {
 		t.Fatalf("Scenario 10: expected no TMS membership for e2e-direct-only, got %d %s", w.Code, w.Body.String())
 	}
+	_ = tProd1
 
 	// ── Scenario 2 & 3: Create DR → add tenant to topology → drift shows +X → refreshTopology joins X, seq+1 ──
 	w = e2eCall(r, "alice", "POST", "/api/v1/deliveryRequest", "application/json",
@@ -310,8 +318,12 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	}
 
 	// Label e2e-prod-02 with env=prod -> drift reports +e2e-prod-02.
-	w = e2eCall(r, "alice", "PUT", fmt.Sprintf("/api/v1/cpiTenant/%d/labels", tProd2.ID), "application/json",
-		`{"labels":{"env":"prod"}}`)
+	tenantPut := func(tn db.CpiTenant, baseRev int, labelsJSON string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"schemaVersion":1,"kind":"CpiTenant","name":%q,"cfApiEndpoint":%q,"cfOrg":%q,"cfSpace":%q,"labels":%s}`,
+			tn.Name, tn.CfApiEndpoint, tn.CfOrg, tn.CfSpace, labelsJSON)
+		return e2eCall(r, "alice", "PUT", fmt.Sprintf("/api/v1/cpiTenant/%s?baseRevision=%d", tn.Name, baseRev), "application/json", body)
+	}
+	w = tenantPut(tProd2, 1, `{"env":"prod"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Scenario 3: label e2e-prod-02 failed: %d %s", w.Code, w.Body.String())
 	}
@@ -363,18 +375,19 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	// ── Scenario 6 & 9: Concurrent topology edit (409 conflict) + post-approval drift on frozen DR ──
 	topoAUpdateV2 := strings.Replace(topoAJSON, `"transportMode":"TMS"`, `"description":"rev2","transportMode":"TMS"`, 1)
 	// User 1 updates baseRevision=1 -> rev 2.
-	w = e2eCall(r, "alice", "PUT", fmt.Sprintf("/api/v1/deliveryTopology/%d?baseRevision=1", topoAID), "application/json", topoAUpdateV2)
+	_ = topoAID
+	w = e2eCall(r, "alice", "PUT", "/api/v1/deliveryTopology/topo-a?baseRevision=1", "application/json", topoAUpdateV2)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Scenario 9: user 1 update failed: %d %s", w.Code, w.Body.String())
 	}
 	// User 2 submits with stale baseRevision=1 -> 409 TOPOLOGY_REVISION_CONFLICT.
-	w = e2eCall(r, "bob", "PUT", fmt.Sprintf("/api/v1/deliveryTopology/%d?baseRevision=1", topoAID), "application/json", topoAUpdateV2)
+	w = e2eCall(r, "bob", "PUT", "/api/v1/deliveryTopology/topo-a?baseRevision=1", "application/json", topoAUpdateV2)
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "TOPOLOGY_REVISION_CONFLICT") {
 		t.Fatalf("Scenario 9: expected 409 TOPOLOGY_REVISION_CONFLICT, got %d %s", w.Code, w.Body.String())
 	}
 
 	// Remove e2e-prod-02 label after DR approval -> frozen DR keeps e2e-prod-02, drift reports MEMBERS_REMOVED.
-	w = e2eCall(r, "alice", "PUT", fmt.Sprintf("/api/v1/cpiTenant/%d/labels", tProd2.ID), "application/json", `{"labels":{}}`)
+	w = tenantPut(tProd2, 2, `{}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Scenario 6: clear label failed: %d %s", w.Code, w.Body.String())
 	}
@@ -388,7 +401,7 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	}
 
 	// ── Scenario 8: Label new prod tenant without cTMS route -> excluded in next DR + missing in tmsView ──
-	w = e2eCall(r, "alice", "PUT", fmt.Sprintf("/api/v1/cpiTenant/%d/labels", tProd3.ID), "application/json", `{"labels":{"env":"prod"}}`)
+	w = tenantPut(tProd3, 1, `{"env":"prod"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Scenario 8: label e2e-prod-03 failed: %d %s", w.Code, w.Body.String())
 	}
@@ -397,7 +410,7 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"cause":"UNREACHABLE"`) || !strings.Contains(w.Body.String(), "e2e-prod-03") {
 		t.Fatalf("Scenario 8: expected e2e-prod-03 excluded UNREACHABLE in new DR, got %d %s", w.Code, w.Body.String())
 	}
-	w = e2eCall(r, "alice", "GET", fmt.Sprintf("/api/v1/deliveryTopology/%d/tmsView", topoAID), "", "")
+	w = e2eCall(r, "alice", "GET", "/api/v1/deliveryTopology/topo-a/tmsView", "", "")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"targetTenant":"e2e-prod-03"`) {
 		t.Fatalf("Scenario 8: expected missing R2 for e2e-prod-03 in tmsView, got %d %s", w.Code, w.Body.String())
 	}
@@ -418,8 +431,9 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &topoCResp)
 	topoCID := topoCResp.Data.Result.TopologyID
 
-	w = e2eCall(r, "alice", "POST", "/api/v1/deliveryRule", "application/json",
-		fmt.Sprintf(`{"ID":%d,"Name":"2602_hotfix","VersionPattern":"*","TopologyID":%d,"Active":true}`, unboundRule.ID, topoCID))
+	_ = topoCID
+	w = e2eCall(r, "alice", "PUT", "/api/v1/deliveryRule/2602-hotfix?baseRevision=2", "application/json",
+		`{"schemaVersion":1,"kind":"DeliveryRule","name":"2602-hotfix","topology":"topo-c","versionPattern":"*","active":true}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Scenario 7: rebind rule to topo-c failed: %d %s", w.Code, w.Body.String())
 	}
@@ -438,7 +452,7 @@ func TestPhase6_P2EndToEndScenarios(t *testing.T) {
 	}
 
 	// ── TMS Node 1:1 Uniqueness: selecting a node already bound to another active tenant returns 409 TMS_NODE_ALREADY_BOUND ──
-	w = e2eCall(r, "alice", "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/tms-extension/node", tDirect.ID), "application/json",
+	w = e2eCall(r, "alice", "POST", "/api/v1/cpiTenant/e2e-direct-only/tmsExtension/node", "application/json",
 		`{"nodeId":103,"nodeName":"N-PROD1"}`)
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "TMS_NODE_ALREADY_BOUND") || !strings.Contains(w.Body.String(), "e2e-prod-01") {
 		t.Fatalf("expected 409 TMS_NODE_ALREADY_BOUND naming e2e-prod-01, got %d %s", w.Code, w.Body.String())

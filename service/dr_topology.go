@@ -135,7 +135,7 @@ func (s *Service) ResolveTopologyForRule(ctx context.Context, rule *db.DeliveryR
 }
 
 func (s *Service) resolveTopology(ctx context.Context, topologyID uint) (*db.ResolvedTopology, uint, error) {
-	cur, err := s.loadTopology(ctx, topologyID)
+	cur, err := s.loadCurrentTopology(ctx, "id = ?", topologyID)
 	if err != nil {
 		if errors.Is(err, ErrTopologyNotFound) {
 			return nil, 0, fmt.Errorf("%w: %w", ErrBoundTopologyDeleted, err)
@@ -405,7 +405,7 @@ func (s *Service) GetDrDrift(ctx context.Context, drID uint) (DrDriftReport, err
 		)
 	}
 
-	cur, err := s.loadTopology(ctx, origin.TopologyID)
+	cur, err := s.loadCurrentTopology(ctx, "id = ?", origin.TopologyID)
 	if err != nil {
 		if errors.Is(err, ErrTopologyNotFound) {
 			report.Unavailable = DriftUnavailableTopologyDeleted

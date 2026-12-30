@@ -23,13 +23,13 @@ import (
 //
 // It does NOT create a TenantBootstrapJob row — preview is lightweight and
 // read-only.  The result is returned directly to the caller (handler).
-func (s *Service) PreviewBootstrap(ctx context.Context, tenantID uint, cfToken string) (*BootstrapPreview, error) {
+func (s *Service) PreviewBootstrap(ctx context.Context, tenantName, cfToken string) (*BootstrapPreview, error) {
 	var tenant db.CpiTenant
-	if err := s.DB.First(&tenant, tenantID).Error; err != nil {
+	if err := s.DB.WithContext(ctx).Where("name = ?", tenantName).First(&tenant).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("%w (%d): %w", ErrTenantNotFound, tenantID, err)
+			return nil, fmt.Errorf("%w (%q): %w", ErrTenantNotFound, tenantName, err)
 		}
-		return nil, fmt.Errorf("fetch tenant %d: %w", tenantID, err)
+		return nil, fmt.Errorf("fetch tenant %q: %w", tenantName, err)
 	}
 
 	inspector, err := newInspector(&tenant, cfToken)
@@ -56,7 +56,7 @@ func (s *Service) PreviewBootstrap(ctx context.Context, tenantID uint, cfToken s
 //
 // cfToken is the short-lived CF Bearer token provided by the Operator.  It is
 // forwarded to the goroutine and never persisted.
-func (s *Service) ApplyBootstrap(ctx context.Context, tenantID uint, cfToken string) (uint, error) {
+func (s *Service) ApplyBootstrap(ctx context.Context, tenantName, cfToken string) (uint, error) {
 	// ── Phase 1: Atomically claim readying state ──────────────────────────────
 	// Read the full tenant under SELECT FOR UPDATE so that the snapshot used by
 	// Phase 2 and the goroutine is guaranteed consistent with the state transition.
@@ -66,19 +66,20 @@ func (s *Service) ApplyBootstrap(ctx context.Context, tenantID uint, cfToken str
 	var tenant db.CpiTenant
 	if err := s.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			First(&tenant, tenantID).Error; err != nil {
+			Where("name = ?", tenantName).First(&tenant).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("%w (%d): %w", ErrTenantNotFound, tenantID, err)
+				return fmt.Errorf("%w (%q): %w", ErrTenantNotFound, tenantName, err)
 			}
 			return err
 		}
 		if tenant.TmsExtensionState == lifecycle.TmsBootstrapping {
 			return fmt.Errorf("%w: TMS extension bootstrap is running; only one bootstrap job at a time", ErrBootstrapConflict)
 		}
-		return s.transitionLifecycleWithTx(tx, tenantID, EventBootstrapStarted)
+		return s.transitionLifecycleWithTx(tx, tenant.ID, EventBootstrapStarted)
 	}); err != nil {
 		return 0, fmt.Errorf("apply: %w", err)
 	}
+	tenantID := tenant.ID
 
 	// ── Phase 2: Synchronous inspect ─────────────────────────────────────────
 	// State is now readying.  Any failure from here must roll back to configured
@@ -129,9 +130,13 @@ func (s *Service) ApplyBootstrap(ctx context.Context, tenantID uint, cfToken str
 }
 
 // GetBootstrapStatus returns the most recent BASE TenantBootstrapJob for the tenant.
-func (s *Service) GetBootstrapStatus(tenantID uint) (*db.TenantBootstrapJob, error) {
+func (s *Service) GetBootstrapStatus(ctx context.Context, tenantName string) (*db.TenantBootstrapJob, error) {
+	tenantID, err := s.resolveTenantID(ctx, tenantName)
+	if err != nil {
+		return nil, err
+	}
 	var job db.TenantBootstrapJob
-	err := s.DB.Where("cpi_tenant_id = ? AND layer = ?", tenantID, lifecycle.LayerBase).
+	err = s.DB.WithContext(ctx).Where("cpi_tenant_id = ? AND layer = ?", tenantID, lifecycle.LayerBase).
 		Order("created_at DESC").
 		First(&job).Error
 	if err != nil {
@@ -152,7 +157,11 @@ func (s *Service) GetBootstrapStatus(tenantID uint) (*db.TenantBootstrapJob, err
 // All writes are atomic in a single transaction. The state transition runs
 // first (SELECT FOR UPDATE), so readying/draft are rejected before any
 // field cleanup or job marking occurs.
-func (s *Service) ResetBootstrap(tenantID uint) error {
+func (s *Service) ResetBootstrap(ctx context.Context, tenantName string) error {
+	tenantID, err := s.resolveTenantID(ctx, tenantName)
+	if err != nil {
+		return err
+	}
 	if err := s.DB.Transaction(func(tx *gorm.DB) error {
 		// State transition first: validates state + acquires row lock.
 		// draft/readying are rejected here → rollback, zero side effects.

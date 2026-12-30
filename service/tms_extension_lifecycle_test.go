@@ -254,7 +254,7 @@ func TestGetCurrentNodeRoutes_RequiresRegistrationAndReturnsFilteredRoutes(t *te
 	tenant := seedTenant(t, tc, "current-routes-"+t.Name())
 
 	svc := newTestService(nil)
-	_, err := svc.GetCurrentNodeRoutes(context.Background(), tenant.ID)
+	_, err := svc.GetCurrentNodeRoutes(context.Background(), tenant.Name)
 	if !errors.Is(err, ErrNodeNotRegistered) {
 		t.Fatalf("expected ErrNodeNotRegistered, got %v", err)
 	}
@@ -273,7 +273,7 @@ func TestGetCurrentNodeRoutes_RequiresRegistrationAndReturnsFilteredRoutes(t *te
 		},
 	}}
 
-	result, err := svc.GetCurrentNodeRoutes(context.Background(), tenant.ID)
+	result, err := svc.GetCurrentNodeRoutes(context.Background(), tenant.Name)
 	if err != nil {
 		t.Fatalf("GetCurrentNodeRoutes failed: %v", err)
 	}

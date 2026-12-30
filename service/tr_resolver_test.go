@@ -115,7 +115,7 @@ func TestGenerateTransportRequest_AllSucceed(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	if fatalErr != nil {
@@ -199,7 +199,7 @@ func TestGenerateTransportRequest_AllSucceed_MultipleOps(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op1.ID, op2.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op1.ID, op2.ID},
 	)
 
 	if fatalErr != nil {
@@ -252,7 +252,7 @@ func TestGenerateTransportRequest_AllFail_ArtifactNotInCatalog(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	if fatalErr == nil {
@@ -344,7 +344,7 @@ func TestGenerateTransportRequest_PartialSuccess(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{opOK.ID, opFail.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{opOK.ID, opFail.ID},
 	)
 
 	if fatalErr != nil {
@@ -386,7 +386,7 @@ func TestGenerateTransportRequest_TenantNotReady(t *testing.T) {
 
 	svc := newTestService(nil)
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), tenant.ID, dr.ID, []uint{1},
+		context.Background(), tenant.Name, dr.ID, []uint{1},
 	)
 	if fatalErr == nil {
 		t.Fatal("expected fatal error for not-ready tenant, got nil")
@@ -413,7 +413,7 @@ func TestGenerateTransportRequest_TmsExtensionNotReady(t *testing.T) {
 
 	svc := newTestService(nil)
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), tenant.ID, dr.ID, []uint{1},
+		context.Background(), tenant.Name, dr.ID, []uint{1},
 	)
 	if fatalErr == nil {
 		t.Fatal("expected fatal error when TMS node not ready, got nil")
@@ -448,7 +448,7 @@ func TestGenerateTransportRequest_MissingTmsSourceNodeInfo(t *testing.T) {
 
 	svc := newTestService(nil)
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), tenant.ID, dr.ID, []uint{op.ID},
+		context.Background(), tenant.Name, dr.ID, []uint{op.ID},
 	)
 	if fatalErr == nil {
 		t.Fatal("expected fatal error when TMS source node info is missing, got nil")
@@ -460,7 +460,7 @@ func TestGenerateTransportRequest_NoMatchingOps(t *testing.T) {
 	svc := newTestService(nil) // CAS is never reached; gate fails at step 3
 
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID,
+		context.Background(), s.tenant.Name, s.dr.ID,
 		[]uint{99999}, // non-existent op ID
 	)
 	if fatalErr == nil {
@@ -494,7 +494,7 @@ func TestExportOneTR_PollFailed(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	if fatalErr != nil {
@@ -539,7 +539,7 @@ func TestExportOneTR_ContextCancellation(t *testing.T) {
 	cancel() // cancel immediately before the call
 
 	_, failed, fatalErr := svc.GenerateTransportRequest(
-		ctx, s.tenant.ID, s.dr.ID, []uint{op.ID},
+		ctx, s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	// acquireTenantForTR may itself fail on cancelled ctx (fatal), or the poll
@@ -579,7 +579,7 @@ func TestExportOneTR_MissingTransportRequestID(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	if fatalErr != nil {
@@ -616,7 +616,7 @@ func TestGenerateTransportRequest_CatalogError(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 	if fatalErr == nil {
 		t.Fatal("expected fatal error on catalog failure, got nil")
@@ -648,7 +648,7 @@ func TestGenerateTransportRequest_PanicRecovery(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	// Must not deadlock — function returns normally.

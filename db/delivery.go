@@ -120,9 +120,12 @@ type BatchJob struct {
 
 type DeliveryRule struct {
 	gorm.Model
-	// Name is globally unique among active (non-soft-deleted) rules.
+	// Name is globally unique among active (non-soft-deleted) rules and immutable
+	// after creation (RFC 032 P7 Decision 1).
 	// The partial unique index excludes soft-deleted rows so a name can be reused after deletion.
-	Name           string `gorm:"uniqueIndex:ux_delivery_rules_name,where:deleted_at IS NULL"`
+	Name           string            `gorm:"uniqueIndex:ux_delivery_rules_name,where:deleted_at IS NULL"`
+	Revision       int               `gorm:"not null;default:1"`
+	Labels         map[string]string `gorm:"serializer:json"`
 	VersionPattern string
 
 	SkipApprove bool // enable skip approval, directly process delivery

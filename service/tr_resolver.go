@@ -175,7 +175,11 @@ func (s *Service) ensureCasGUIDs(ctx context.Context, casClient cas.CasService, 
 // fatalErr is non-nil when a pre-op step fails and no TR was attempted.
 // succeeded and failed are per-op results; callers must inspect both —
 // succeeded TRs are already persisted and must not be re-created.
-func (s *Service) GenerateTransportRequest(ctx context.Context, tenantID, deliveryRequestID uint, artifactOperationIDs []uint) (map[uint]*TransportRequest, map[uint]error, error) {
+func (s *Service) GenerateTransportRequest(ctx context.Context, tenantName string, deliveryRequestID uint, artifactOperationIDs []uint) (map[uint]*TransportRequest, map[uint]error, error) {
+	tenantID, err := s.resolveTenantID(ctx, tenantName)
+	if err != nil {
+		return nil, nil, err
+	}
 	ctx, span := cpiotel.Tracer().Start(ctx, "GenerateTransportRequest",
 		oteltrace.WithAttributes(cpiotel.GenerateTRSpanAttrs(deliveryRequestID, tenantID, "", len(artifactOperationIDs))...))
 	defer span.End()

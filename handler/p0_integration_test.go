@@ -329,7 +329,7 @@ func TestGetCentralTmsContext_NeverConfigured_Returns404(t *testing.T) {
 }
 
 func TestUpsertCpiTenant_Update_IgnoresTmsFields(t *testing.T) {
-	h, database := newTestHandler(t)
+	_, database := newTestHandler(t)
 
 	// Seed a tenant with known TMS state.
 	tenant := db.CpiTenant{
@@ -344,23 +344,18 @@ func TestUpsertCpiTenant_Update_IgnoresTmsFields(t *testing.T) {
 		t.Fatalf("create tenant: %v", err)
 	}
 
-	// Try to update with TMS fields in the body — they should be ignored.
-	body := map[string]any{
-		"ID":                    tenant.ID,
-		"Name":                  "whitelist-test",
-		"Group":                 "new-group",
-		"TmsExtensionState":     "not_started",
-		"TmsSourceNodeName":     "hacked-node",
-		"TmsSourceNodeID":       999,
-		"PirApiDestinationName": "HACKED_PIR",
-		"LifecycleState":        "draft",
-		"CfApiEndpoint":         "",
-		"CfOrg":                 "",
-		"CfSpace":               "",
-	}
+	// Label update ignores any extra status fields in the body and never touches
+	// system-owned lifecycle / TMS / destination / CF columns.
+	r := newRouterWithHandler(&Handler{db: database, svc: &service.Service{DB: database}})
+	database.Model(&tenant).Updates(map[string]any{
+		"revision":        1,
+		"cf_api_endpoint": "https://api.cf.example",
+		"cf_org":          "11111111-1111-1111-1111-111111111111",
+		"cf_space":        "22222222-2222-2222-2222-222222222222",
+	})
+	body := `{"schemaVersion":1,"kind":"CpiTenant","name":"whitelist-test","cfApiEndpoint":"https://api.cf.example","cfOrg":"11111111-1111-1111-1111-111111111111","cfSpace":"22222222-2222-2222-2222-222222222222","labels":{"env":"prod"},"tmsExtensionState":"not_started","tmsSourceNodeName":"hacked-node","tmsSourceNodeId":999,"pirApiDestinationName":"HACKED_PIR","lifecycleState":"draft"}`
 
-	w := postJSON(t, h.UpsertCpiTenant, body)
-
+	w := call(r, "PUT", "/api/v1/cpiTenant/whitelist-test?baseRevision=1", "application/json", body, allScopes)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body = %s", w.Code, w.Body.String())
 	}
@@ -368,7 +363,7 @@ func TestUpsertCpiTenant_Update_IgnoresTmsFields(t *testing.T) {
 	var got db.CpiTenant
 	database.First(&got, tenant.ID)
 
-	// Protected fields should be unchanged (Group was removed from whitelist in P2 Decision 9).
+	// Protected fields should be unchanged.
 	if got.TmsExtensionState != lifecycle.TmsBootstrapped {
 		t.Errorf("TmsExtensionState = %q, want %q (should be ignored)", got.TmsExtensionState, lifecycle.TmsBootstrapped)
 	}
@@ -386,31 +381,29 @@ func TestUpsertCpiTenant_Update_IgnoresTmsFields(t *testing.T) {
 	}
 }
 
-// RFC 032 D31: topologies reference tenants by name, so names are immutable.
-func TestUpsertCpiTenant_Update_RejectsRename(t *testing.T) {
-	h, database := newTestHandler(t)
-	tenant := db.CpiTenant{Name: "immutable-name", CfApiEndpoint: "https://api.cf.example", CfOrg: "org-immutable"}
+// RFC 032 D31 / P7: standard PUT /cpiTenant/:name rejects renaming with TENANT_NAME_IMMUTABLE.
+func TestUpdateCpiTenant_ImmutableNameRejected(t *testing.T) {
+	_, database := newTestHandler(t)
+	tenant := db.CpiTenant{
+		Name: "immutable-name", Revision: 1,
+		CfApiEndpoint: "https://api.cf.example",
+		CfOrg:         "11111111-1111-1111-1111-111111111111",
+		CfSpace:       "22222222-2222-2222-2222-222222222222",
+	}
 	if err := database.Create(&tenant).Error; err != nil {
 		t.Fatalf("create tenant: %v", err)
 	}
 	t.Cleanup(func() { database.Unscoped().Delete(&db.CpiTenant{}, tenant.ID) })
 
-	w := postJSON(t, h.UpsertCpiTenant, map[string]any{"ID": tenant.ID, "Name": "renamed"})
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"TENANT_NAME_IMMUTABLE"`) {
+	r := newRouterWithHandler(&Handler{db: database, svc: &service.Service{DB: database}})
+	renameBody := `{"schemaVersion":1,"kind":"CpiTenant","name":"renamed","cfApiEndpoint":"https://api.cf.example","cfOrg":"11111111-1111-1111-1111-111111111111","cfSpace":"22222222-2222-2222-2222-222222222222"}`
+	w := call(r, "PUT", "/api/v1/cpiTenant/immutable-name?baseRevision=1", "application/json", renameBody, allScopes)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "TENANT_NAME_IMMUTABLE") {
 		t.Fatalf("status = %d, want 400 TENANT_NAME_IMMUTABLE; body = %s", w.Code, w.Body.String())
 	}
 	var got db.CpiTenant
 	database.First(&got, tenant.ID)
 	if got.Name != "immutable-name" {
 		t.Fatalf("tenant changed: %+v", got)
-	}
-
-	// Omitting the name succeeds without mutating the name.
-	if w := postJSON(t, h.UpsertCpiTenant, map[string]any{"ID": tenant.ID}); w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body = %s", w.Code, w.Body.String())
-	}
-	database.First(&got, tenant.ID)
-	if got.Name != "immutable-name" {
-		t.Fatalf("unexpected tenant: %+v", got)
 	}
 }

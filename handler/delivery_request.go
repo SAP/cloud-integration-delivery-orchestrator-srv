@@ -284,6 +284,43 @@ func (h *Handler) DeleteDr(c *gin.Context) {
 	OK(c, id)
 }
 
+// CheckDeliveryRequestRules validates candidate ops against the delivery request's
+// bound DeliveryRule and resolved topology targets (POST /api/v1/deliveryRequest/ruleCheck).
+func (h *Handler) CheckDeliveryRequestRules(c *gin.Context) {
+	var req OpsRequest
+	if err := c.ShouldBindBodyWithJSON(&req); err != nil {
+		Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.DeliveryRequestID == 0 {
+		Fail(c, http.StatusBadRequest, "missing deliveryRequestID")
+		return
+	}
+	dr, err := h.svc.QueryDrWithAssociations(req.DeliveryRequestID)
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	rule, err := h.svc.GetDeliveryRuleWithAcc(dr.DeliveryRuleID)
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	targetTenants, err := h.svc.ResolvedTopologyTenants(c.Request.Context(), dr.ResolvedTopology, false)
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	for i := range req.Ops {
+		op := &req.Ops[i]
+		if err := h.svc.DeliveryRuleCheck(c.Request.Context(), op, &rule, targetTenants); err != nil {
+			Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	OK(c, "delivery rule check passed")
+}
+
 // checkJIRA validates JIRA link format
 // Expected format: https://jira.tools.sap/browse/<ISSUE-KEY>
 func checkJIRA(jira string, rule db.DeliveryRule) error {
@@ -524,8 +561,9 @@ func (h *Handler) HandleCancelDr(c *gin.Context) {
 // DB loading, CAS catalog resolution, ContentResource grouping, and TR write-back
 // are all handled by the service layer.
 func (h *Handler) HandleGenTR(ctx *gin.Context) {
-	tenantID, ok := parseTenantID(ctx)
-	if !ok {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "tenant name is required")
 		return
 	}
 
@@ -564,7 +602,7 @@ func (h *Handler) HandleGenTR(ctx *gin.Context) {
 		return
 	}
 
-	succeeded, failed, fatalErr := h.svc.GenerateTransportRequest(context.WithoutCancel(ctx.Request.Context()), tenantID, body.DeliveryRequestID, body.ArtifactOperationIDs)
+	succeeded, failed, fatalErr := h.svc.GenerateTransportRequest(context.WithoutCancel(ctx.Request.Context()), name, body.DeliveryRequestID, body.ArtifactOperationIDs)
 	if fatalErr != nil {
 		FailErr(ctx, fatalErr)
 		return

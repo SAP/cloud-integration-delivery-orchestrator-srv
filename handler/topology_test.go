@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -36,7 +37,10 @@ func newTopologyRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 
 	r := gin.New()
 	r.Use(func(c *gin.Context) {
-		claim := db.UaaClaims{UserID: "test-user"}
+		claim := db.UaaClaims{
+			UserID: "test-user",
+			Scope:  strings.Split(c.GetHeader("X-Test-Scopes"), ","),
+		}
 		claim.Subject = "test-user" // service.UserID reads the JWT subject.
 		c.Set("uaa_claim", claim)
 	})
@@ -53,8 +57,10 @@ func newTopologyRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	}
 	h.SetupRoutes(r.Group("/api/v1"), r.Group("/api/v2"), requireScope)
 
+	seedOrgs := []string{"11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"}
+	seedSpaces := []string{"aaaaaaaa-1111-1111-1111-111111111111", "bbbbbbbb-2222-2222-2222-222222222222"}
 	for i, name := range []string{"h-src", "h-prod"} {
-		tn := db.CpiTenant{Name: name, CfApiEndpoint: "https://api.cf.example", CfOrg: name,
+		tn := db.CpiTenant{Name: name, Revision: 1, CfApiEndpoint: "https://api.cf.example", CfOrg: seedOrgs[i], CfSpace: seedSpaces[i],
 			LifecycleState: lifecycle.TenantReady, Labels: map[string]string{"tier": "hprod"}}
 		if i == 0 {
 			tn.Labels = nil
@@ -99,11 +105,9 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 		t.Fatalf("dry-run: %d %s", w.Code, w.Body.String())
 	}
 	var preview struct {
-		Data struct {
-			Result service.TopologyPreview `json:"result"`
-		} `json:"data"`
+		Data service.TopologyWriteResult `json:"data"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || preview.Data.Result.Revision != 1 {
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || preview.Data.Resource == nil || preview.Data.Resource.Revision != 1 {
 		t.Fatalf("dry-run must return its predicted revision: %v %s", err, w.Body.String())
 	}
 
@@ -112,16 +116,13 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 		t.Fatalf("create: %d %s", w.Code, w.Body.String())
 	}
 	var created struct {
-		Data struct {
-			Result service.TopologyPreview `json:"result"`
-		} `json:"data"`
+		Data service.TopologyWriteResult `json:"data"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &created)
-	if created.Data.Result.Revision != 1 {
+	if created.Data.Resource == nil || created.Data.Resource.Revision != 1 {
 		t.Fatalf("create body %s", w.Body.String())
 	}
-	id := created.Data.Result.TopologyID
-	base := "/api/v1/deliveryTopology/" + itoa(id)
+	base := "/api/v1/deliveryTopology/h-topo"
 
 	if w = call(r, "PUT", base, "application/yaml", handlerTopoYAML, allScopes); w.Code != 400 {
 		t.Fatalf("missing baseRevision: %d", w.Code)
@@ -129,16 +130,29 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 	if w = call(r, "PUT", base+"?baseRevision=1", "application/yaml", handlerTopoYAML+"---\n"+handlerTopoYAML, allScopes); w.Code != 400 {
 		t.Fatalf("two documents: %d", w.Code)
 	}
+	// Rename attempt via PUT → 400 TOPOLOGY_NAME_IMMUTABLE
+	renamed := strings.Replace(handlerTopoYAML, "name: h-topo", "name: h-topo-new", 1)
+	if w = call(r, "PUT", base+"?baseRevision=1", "application/yaml", renamed, allScopes); w.Code != 400 || !strings.Contains(w.Body.String(), "TOPOLOGY_NAME_IMMUTABLE") {
+		t.Fatalf("rename must fail with TOPOLOGY_NAME_IMMUTABLE: %d %s", w.Code, w.Body.String())
+	}
 	changed := strings.Replace(handlerTopoYAML, "transportMode: DIRECT", "description: changed\ntransportMode: DIRECT", 1)
 	w = call(r, "PUT", base+"?baseRevision=1&dryRun=true", "application/yaml", changed, allScopes)
-	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || w.Code != 200 || preview.Data.Result.Revision != 2 || preview.Data.Result.Resolved == nil || preview.Data.Result.Resolved.Origin.Revision != 2 {
+	if err := json.Unmarshal(w.Body.Bytes(), &preview); err != nil || w.Code != 200 || preview.Data.Resource == nil || preview.Data.Resource.Revision != 2 || preview.Data.Resource.ResolvedTopology == nil || preview.Data.Resource.ResolvedTopology.Origin.Revision != 2 {
 		t.Fatalf("update dry-run must return revision 2: %v %d %s", err, w.Code, w.Body.String())
 	}
-	if w = call(r, "PUT", base+"?baseRevision=1", "application/yaml", changed, allScopes); w.Code != 200 || !strings.Contains(w.Body.String(), `"revision":2`) {
+	if w = call(r, "PUT", base+"?baseRevision=1", "application/yaml", changed, allScopes); w.Code != 200 || !strings.Contains(w.Body.String(), `"revision":2`) || !strings.Contains(w.Body.String(), `"resource":`) {
 		t.Fatalf("update: %d %s", w.Code, w.Body.String())
 	}
 	if w = call(r, "PUT", base+"?baseRevision=1", "application/yaml", handlerTopoYAML, allScopes); w.Code != 409 || !strings.Contains(w.Body.String(), "TOPOLOGY_REVISION_CONFLICT") {
 		t.Fatalf("stale base: %d %s", w.Code, w.Body.String())
+	}
+	// Declarative upsert via allowMissing=true creates missing topology and updates existing.
+	upsertYAML := strings.Replace(handlerTopoYAML, "name: h-topo", "name: h-upsert", 1)
+	if w = call(r, "PUT", "/api/v1/deliveryTopology/h-upsert?allowMissing=true", "application/yaml", upsertYAML, allScopes); w.Code != 200 || !strings.Contains(w.Body.String(), `"revision":1`) {
+		t.Fatalf("allowMissing create: %d %s", w.Code, w.Body.String())
+	}
+	if w = call(r, "DELETE", "/api/v1/deliveryTopology/h-upsert", "", "", allScopes); w.Code != http.StatusNoContent {
+		t.Fatalf("delete h-upsert: %d", w.Code)
 	}
 
 	w = call(r, "GET", base+"/export?revision=1", "", "", allScopes)
@@ -152,13 +166,13 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 	if w = call(r, "GET", base+"/revisions/9", "", "", allScopes); w.Code != 404 {
 		t.Fatalf("missing revision: %d %s", w.Code, w.Body.String())
 	}
-	if w = call(r, "GET", base, "", "", "DeliveryRule.Read"); w.Code != 200 || !strings.Contains(w.Body.String(), `"tenant":"h-prod"`) {
+	if w = call(r, "GET", base, "", "", "DeliveryRule.Read"); w.Code != 200 || !strings.Contains(w.Body.String(), `"tenant":"h-prod"`) || !strings.Contains(w.Body.String(), `"revision":2`) {
 		t.Fatalf("detail: %d %s", w.Code, w.Body.String())
 	}
 	if w = call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, "DeliveryRule.Read"); w.Code != 403 {
 		t.Fatalf("create without Manage: %d", w.Code)
 	}
-	if w = call(r, "DELETE", base, "", "", allScopes); w.Code != 200 {
+	if w = call(r, "DELETE", base, "", "", allScopes); w.Code != http.StatusNoContent {
 		t.Fatalf("delete: %d", w.Code)
 	}
 	if w = call(r, "GET", base, "", "", allScopes); w.Code != 404 {
@@ -167,16 +181,12 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 }
 
 func TestTopologyAPI_NotFoundCodes(t *testing.T) {
-	r, database := newTopologyRouter(t)
+	r, _ := newTopologyRouter(t)
 	if w := call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, allScopes); w.Code != http.StatusOK {
 		t.Fatalf("create: %d %s", w.Code, w.Body.String())
 	}
-	var row db.DeliveryTopology
-	if err := database.First(&row).Error; err != nil {
-		t.Fatal(err)
-	}
-	base := "/api/v1/deliveryTopology/" + itoa(row.ID)
-	missing := "/api/v1/deliveryTopology/" + itoa(row.ID+1000)
+	base := "/api/v1/deliveryTopology/h-topo"
+	missing := "/api/v1/deliveryTopology/h-missing"
 	for _, c := range []struct{ path, code string }{
 		{base + "/revisions/9", "TOPOLOGY_REVISION_NOT_FOUND"},
 		{base + "/export?revision=9", "TOPOLOGY_REVISION_NOT_FOUND"},
@@ -193,7 +203,7 @@ func TestTopologyAPI_NotFoundCodes(t *testing.T) {
 			t.Fatalf("%s: want 404 %s, got %d %s (%v)", c.path, c.code, w.Code, w.Body.String(), err)
 		}
 	}
-	if w := call(r, "DELETE", base, "", "", allScopes); w.Code != http.StatusOK {
+	if w := call(r, "DELETE", base, "", "", allScopes); w.Code != http.StatusNoContent {
 		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
 	}
 	for _, path := range []string{base + "/revisions/1", base + "/export?revision=1", base + "/export?revision=9"} {
@@ -216,8 +226,8 @@ func TestTopologyAPI_DeleteRecordsActor(t *testing.T) {
 	if err := database.Model(&row).Update("updated_by", "previous-editor").Error; err != nil {
 		t.Fatal(err)
 	}
-	path := "/api/v1/deliveryTopology/" + itoa(row.ID)
-	if w := call(r, "DELETE", path, "", "", allScopes); w.Code != http.StatusOK {
+	path := "/api/v1/deliveryTopology/" + row.Name
+	if w := call(r, "DELETE", path, "", "", allScopes); w.Code != http.StatusNoContent {
 		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
 	}
 	if err := database.Unscoped().First(&row, row.ID).Error; err != nil || !row.DeletedAt.Valid || row.UpdatedBy != "test-user" {
@@ -257,7 +267,7 @@ func TestTopologyAPI_RequestInputLimits(t *testing.T) {
 	if err := database.First(&row).Error; err != nil {
 		t.Fatal(err)
 	}
-	updatePath := "/api/v1/deliveryTopology/" + itoa(row.ID) + "?baseRevision=1"
+	updatePath := "/api/v1/deliveryTopology/" + row.Name + "?baseRevision=1"
 	endpoints := []struct{ name, method, path string }{
 		{"create", "POST", "/api/v1/deliveryTopology"},
 		{"create preview", "POST", "/api/v1/deliveryTopology?dryRun=true"},
@@ -268,7 +278,7 @@ func TestTopologyAPI_RequestInputLimits(t *testing.T) {
 		name, body, code string
 		status           int
 	}{
-		{"over limit", handlerTopoYAML + strings.Repeat("\n", maxTopologyBody+1-len(handlerTopoYAML)), "TOPOLOGY_BODY_TOO_LARGE", http.StatusRequestEntityTooLarge},
+		{"over limit", handlerTopoYAML + strings.Repeat("\n", maxResourceBody+1-len(handlerTopoYAML)), "TOPOLOGY_BODY_TOO_LARGE", http.StatusRequestEntityTooLarge},
 		{"multiple documents", handlerTopoYAML + "---\n" + handlerTopoYAML, "TOPOLOGY_DOCUMENT_COUNT_INVALID", http.StatusBadRequest},
 	} {
 		for _, endpoint := range endpoints {
@@ -284,10 +294,14 @@ func TestTopologyAPI_RequestInputLimits(t *testing.T) {
 		}
 	}
 
-	boundary := strings.Replace(handlerTopoYAML, "name: h-topo", "name: h-boundary", 1)
-	boundary += strings.Repeat("\n", maxTopologyBody-len(boundary))
-	for _, endpoint := range []struct{ method, path string }{{"POST", "/api/v1/deliveryTopology?dryRun=true"}, {"PUT", updatePath + "&dryRun=true"}} {
-		w := call(r, endpoint.method, endpoint.path, "application/yaml", boundary, allScopes)
+	boundaryPost := strings.Replace(handlerTopoYAML, "name: h-topo", "name: h-boundary", 1)
+	boundaryPost += strings.Repeat("\n", maxResourceBody-len(boundaryPost))
+	boundaryPut := handlerTopoYAML + strings.Repeat("\n", maxResourceBody-len(handlerTopoYAML))
+	for _, endpoint := range []struct{ method, path, body string }{
+		{"POST", "/api/v1/deliveryTopology?dryRun=true", boundaryPost},
+		{"PUT", updatePath + "&dryRun=true", boundaryPut},
+	} {
+		w := call(r, endpoint.method, endpoint.path, "application/yaml", endpoint.body, allScopes)
 		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"violations":[]`) {
 			t.Fatalf("exactly 1 MiB must remain valid: %d %s", w.Code, w.Body.String())
 		}
@@ -308,7 +322,7 @@ func TestReadTopologyInput_ReadErrorIsNotBodyTooLarge(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(w)
 	ctx.Request = httptest.NewRequest("POST", "/api/v1/deliveryTopology", nil)
 	ctx.Request.Body = io.NopCloser(iotest.ErrReader(errors.New("read failed")))
-	if _, ok := readTopologyInput(ctx); ok || w.Code != http.StatusBadRequest ||
+	if _, _, ok := bindTopologyDoc(ctx, false); ok || w.Code != http.StatusBadRequest ||
 		!strings.Contains(w.Body.String(), "cannot read request body: read failed") || strings.Contains(w.Body.String(), "TOPOLOGY_BODY_TOO_LARGE") {
 		t.Fatalf("other read errors must remain 400: %d %s", w.Code, w.Body.String())
 	}
@@ -351,7 +365,7 @@ func TestTopologyAPI_ExportLegacyUnicodeName(t *testing.T) {
 	if err := database.Create(&revision).Error; err != nil {
 		t.Fatal(err)
 	}
-	w := call(r, "GET", "/api/v1/deliveryTopology/"+itoa(row.ID)+"/export", "", "", allScopes)
+	w := call(r, "GET", "/api/v1/deliveryTopology/%E7%94%9F%E4%BA%A7/export", "", "", allScopes)
 	disposition, params, err := mime.ParseMediaType(w.Header().Get("Content-Disposition"))
 	if w.Code != 200 || err != nil || disposition != "attachment" || params["filename"] != "生产.yaml" ||
 		!strings.Contains(w.Header().Get("Content-Disposition"), "filename*=utf-8''") || !strings.Contains(w.Body.String(), "name: 生产") {
@@ -391,65 +405,53 @@ func TestTopologyAPI_SourceExcludeRejected(t *testing.T) {
 	}
 }
 
-func TestLabelsAPI_ScopesAndUpsertIgnoresLabels(t *testing.T) {
+func tenantPutDoc(tn db.CpiTenant, labelsJSON string) string {
+	return fmt.Sprintf(`{"schemaVersion":1,"kind":"CpiTenant","name":%q,"cfApiEndpoint":%q,"cfOrg":%q,"cfSpace":%q,"labels":%s}`,
+		tn.Name, tn.CfApiEndpoint, tn.CfOrg, tn.CfSpace, labelsJSON)
+}
+
+func TestLabelsAPI_ScopesAndLabelUpdates(t *testing.T) {
 	r, database := newTopologyRouter(t)
 	var tn db.CpiTenant
 	database.Where("name = ?", "h-src").First(&tn)
-	path := "/api/v1/cpiTenant/" + itoa(tn.ID) + "/labels"
+	path := "/api/v1/cpiTenant/h-src"
 
-	if w := call(r, "PUT", path, "application/json", `{"labels":{"tier":"x"}}`, "CpiTenant.Read,CpiTenant.Manage"); w.Code != 403 {
-		t.Fatalf("without DeliveryRule.Manage: %d", w.Code)
-	}
-	if w := call(r, "POST", path+"/plan", "application/json", `{"labels":{"tier":"x"}}`, "CpiTenant.Read,CpiTenant.Manage"); w.Code != 403 {
-		t.Fatalf("plan without DeliveryRule.Manage: %d", w.Code)
-	}
-	if w := call(r, "PUT", path, "application/json", `{"labels":{"tier":"x"}}`, "CpiTenant.Read,DeliveryRule.Manage"); w.Code != 403 {
+	// D8 revised in P7: updating a tenant (including labels) requires CpiTenant.Manage only.
+	if w := call(r, "PUT", path+"?baseRevision=1", "application/json", tenantPutDoc(tn, `{"tier":"x"}`), "CpiTenant.Read,DeliveryRule.Manage"); w.Code != 403 {
 		t.Fatalf("without CpiTenant.Manage: %d", w.Code)
 	}
-	if w := call(r, "POST", path+"/plan", "application/json", `{"labels":{"tier":"x"}}`, "CpiTenant.Read,DeliveryRule.Manage"); w.Code != 403 {
-		t.Fatalf("plan without CpiTenant.Manage: %d", w.Code)
+	if w := call(r, "PUT", path+"?baseRevision=1&dryRun=true", "application/json", tenantPutDoc(tn, `{"tier":"x"}`), "CpiTenant.Read,CpiTenant.Manage"); w.Code != 200 {
+		t.Fatalf("dryRun with CpiTenant.Manage only must succeed: %d %s", w.Code, w.Body.String())
 	}
-	// A missing labels key must not clear the labels.
-	if w := call(r, "POST", path+"/plan", "application/json", `{}`, allScopes); w.Code != 400 {
-		t.Fatalf("plan without labels: %d %s", w.Code, w.Body.String())
+	// Missing baseRevision without allowMissing must fail with 400.
+	if w := call(r, "PUT", path, "application/json", tenantPutDoc(tn, `{}`), allScopes); w.Code != 400 {
+		t.Fatalf("missing baseRevision: %d %s", w.Code, w.Body.String())
 	}
-	if w := call(r, "PUT", path, "application/json", `{"confirm":true}`, allScopes); w.Code != 400 {
-		t.Fatalf("missing labels: %d %s", w.Code, w.Body.String())
-	}
-	if w := call(r, "GET", "/api/v1/cpiTenant/999999/topologies", "", "", "CpiTenant.Read"); w.Code != 404 {
+
+	if w := call(r, "GET", "/api/v1/cpiTenant/no-such-tenant/topologies", "", "", "CpiTenant.Read"); w.Code != 404 {
 		t.Fatalf("topologies of a missing tenant: %d", w.Code)
 	}
-	if w := call(r, "PUT", path, "application/json", `{"labels":{"bad key":"x"}}`, allScopes); w.Code != 400 {
+	if w := call(r, "PUT", path+"?baseRevision=1", "application/json", tenantPutDoc(tn, `{"bad key":"x"}`), allScopes); w.Code != 400 {
 		t.Fatalf("invalid labels: %d %s", w.Code, w.Body.String())
 	}
-	if w := call(r, "PUT", path, "application/json", `{"labels":{"tier":"x"}}`, allScopes); w.Code != 200 {
+	if w := call(r, "PUT", path+"?baseRevision=1", "application/json", tenantPutDoc(tn, `{"tier":"x"}`), allScopes); w.Code != 200 {
 		t.Fatalf("apply: %d %s", w.Code, w.Body.String())
 	}
-	if w := call(r, "GET", "/api/v1/cpiTenant/labels", "", "", "CpiTenant.Read"); w.Code != 200 || !strings.Contains(w.Body.String(), `"key":"tier"`) {
+	if w := call(r, "GET", "/api/v1/tenantLabels", "", "", "CpiTenant.Read"); w.Code != 200 || !strings.Contains(w.Body.String(), `"key":"tier"`) {
 		t.Fatalf("usage: %d %s", w.Code, w.Body.String())
 	}
-	if w := call(r, "GET", "/api/v1/cpiTenant/"+itoa(tn.ID)+"/topologies", "", "", "CpiTenant.Read"); w.Code != 200 {
+	if w := call(r, "GET", "/api/v1/cpiTenant/h-src/topologies", "", "", "CpiTenant.Read"); w.Code != 200 {
 		t.Fatalf("topologies: %d %s", w.Code, w.Body.String())
 	}
 
-	// The generic upsert whitelist does not include labels.
-	body := `{"ID":` + itoa(tn.ID) + `,"Name":"h-src","Labels":{"tier":"hacked"}}`
-	if w := call(r, "POST", "/api/v1/cpiTenant", "application/json", body, allScopes); w.Code != 200 {
-		t.Fatalf("upsert: %d %s", w.Code, w.Body.String())
+	// Clearing all labels via standard PUT /cpiTenant/:name (revision 2 -> 3).
+	if w := call(r, "PUT", path+"?baseRevision=2", "application/json", tenantPutDoc(tn, `{}`), allScopes); w.Code != 200 {
+		t.Fatalf("explicit clear: %d %s", w.Code, w.Body.String())
 	}
 	var after db.CpiTenant
 	database.First(&after, tn.ID)
-	if after.Labels["tier"] != "x" {
-		t.Fatalf("upsert must not change labels, got %v", after.Labels)
-	}
-
-	// Clearing all labels needs an explicit empty object.
-	if w := call(r, "PUT", path, "application/json", `{"labels":{}}`, allScopes); w.Code != 200 {
-		t.Fatalf("explicit clear: %d %s", w.Code, w.Body.String())
-	}
-	database.First(&after, tn.ID)
-	if len(after.Labels) != 0 {
-		t.Fatalf("labels not cleared: %v", after.Labels)
+	if len(after.Labels) != 0 || after.Revision != 3 {
+		t.Fatalf("labels not cleared or revision not bumped: labels=%v rev=%d", after.Labels, after.Revision)
 	}
 }
 
@@ -459,28 +461,31 @@ func TestLabelsAPI_PrefixedKeys(t *testing.T) {
 	if err := database.Where("name = ?", "h-prod").First(&tenant).Error; err != nil {
 		t.Fatal(err)
 	}
-	path := "/api/v1/cpiTenant/" + itoa(tenant.ID) + "/labels"
-	labels := `{"labels":{"delivery.example.com/tier":"prod","tier":"test"}}`
-	for _, req := range []struct{ method, path string }{{"POST", path + "/plan"}, {"PUT", path}} {
-		w := call(r, req.method, req.path, "application/json", labels, allScopes)
+	path := "/api/v1/cpiTenant/h-prod"
+	doc := tenantPutDoc(tenant, `{"delivery.example.com/tier":"prod","tier":"test"}`)
+	for _, dry := range []bool{true, false} {
+		q := "?baseRevision=1"
+		if dry {
+			q += "&dryRun=true"
+		}
+		w := call(r, "PUT", path+q, "application/json", doc, allScopes)
 		var body struct {
-			Data service.LabelPlanResult `json:"data"`
+			Data service.TenantWriteResult `json:"data"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || len(body.Data.Labels) != 2 || body.Data.Labels["delivery.example.com/tier"] != "prod" || body.Data.Labels["tier"] != "test" {
-			t.Fatalf("prefixed and unprefixed keys must stay distinct: %d %s (%v)", w.Code, w.Body.String(), err)
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || body.Data.Resource == nil ||
+			len(body.Data.Resource.Labels) != 2 || body.Data.Resource.Labels["delivery.example.com/tier"] != "prod" || body.Data.Resource.Labels["tier"] != "test" {
+			t.Fatalf("prefixed and unprefixed keys must stay distinct (dry=%v): %d %s (%v)", dry, w.Code, w.Body.String(), err)
 		}
-		if req.method == "POST" {
+		if dry {
 			var unchanged db.CpiTenant
 			if err := database.First(&unchanged, tenant.ID).Error; err != nil || len(unchanged.Labels) != 1 || unchanged.Labels["tier"] != "hprod" {
 				t.Fatalf("preview must not write labels: %+v (%v)", unchanged.Labels, err)
 			}
 		}
 	}
-	for _, req := range []struct{ method, path string }{{"POST", path + "/plan"}, {"PUT", path}} {
-		w := call(r, req.method, req.path, "application/json", `{"labels":{"Delivery.example.com/tier":"prod"}}`, allScopes)
-		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"LABELS_INVALID"`) {
-			t.Fatalf("invalid prefix: %d %s", w.Code, w.Body.String())
-		}
+	w := call(r, "PUT", path+"?baseRevision=2", "application/json", tenantPutDoc(tenant, `{"Delivery.example.com/tier":"prod"}`), allScopes)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"LABELS_INVALID"`) {
+		t.Fatalf("invalid prefix: %d %s", w.Code, w.Body.String())
 	}
 	var stored db.CpiTenant
 	if err := database.First(&stored, tenant.ID).Error; err != nil || len(stored.Labels) != 2 || stored.Labels["delivery.example.com/tier"] != "prod" || stored.Labels["tier"] != "test" {
@@ -495,20 +500,24 @@ func TestLabelsAPI_ExecutionChanges(t *testing.T) {
 	}
 	var tenant db.CpiTenant
 	database.Where("name = ?", "h-prod").First(&tenant)
-	path := "/api/v1/cpiTenant/" + itoa(tenant.ID) + "/labels"
-	for _, req := range []struct{ method, path string }{{"POST", path + "/plan"}, {"PUT", path}} {
-		w := call(r, req.method, req.path, "application/json", `{"labels":{}}`, allScopes)
+	path := "/api/v1/cpiTenant/h-prod"
+	for _, dry := range []bool{true, false} {
+		q := "?baseRevision=1"
+		if dry {
+			q += "&dryRun=true"
+		}
+		w := call(r, "PUT", path+q, "application/json", tenantPutDoc(tenant, `{}`), allScopes)
 		var body struct {
-			Data service.LabelPlanResult `json:"data"`
+			Data service.TenantWriteResult `json:"data"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != 200 {
-			t.Fatalf("%s: %d %s (%v)", req.method, w.Code, w.Body.String(), err)
+			t.Fatalf("dry=%v: %d %s (%v)", dry, w.Code, w.Body.String(), err)
 		}
 		if len(body.Data.ExecutionChanges) != 1 || body.Data.ExecutionChanges[0].Stage != "prod" ||
-			body.Data.ExecutionChanges[0].Kind != "MEMBERS_REMOVED" || body.Data.ExecutionChanges[0].Tenants[0] != "h-prod" || body.Data.RequiresConfirm {
+			body.Data.ExecutionChanges[0].Kind != "MEMBERS_REMOVED" || body.Data.ExecutionChanges[0].Tenants[0] != "h-prod" {
 			t.Fatalf("bad member delta response: %s", w.Body.String())
 		}
-		if req.method == "POST" {
+		if dry {
 			var unchanged db.CpiTenant
 			database.First(&unchanged, tenant.ID)
 			if unchanged.Labels["tier"] != "hprod" {
@@ -526,15 +535,7 @@ func TestTopologyAPI_TmsView(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("create direct: %d %s", w.Code, w.Body.String())
 	}
-	var directResp struct {
-		Data struct {
-			Result struct {
-				TopologyID uint `json:"topologyId"`
-			} `json:"result"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(w.Body.Bytes(), &directResp)
-	w = call(r, "GET", "/api/v1/deliveryTopology/"+itoa(directResp.Data.Result.TopologyID)+"/tmsView", "", "", "DeliveryRule.Read")
+	w = call(r, "GET", "/api/v1/deliveryTopology/h-topo/tmsView", "", "", "DeliveryRule.Read")
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "TOPOLOGY_NOT_TMS") {
 		t.Fatalf("expected 400 TOPOLOGY_NOT_TMS, got %d %s", w.Code, w.Body.String())
 	}
@@ -546,21 +547,13 @@ func TestTopologyAPI_TmsView(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("create tms: %d %s", w.Code, w.Body.String())
 	}
-	var tmsResp struct {
-		Data struct {
-			Result struct {
-				TopologyID uint `json:"topologyId"`
-			} `json:"result"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(w.Body.Bytes(), &tmsResp)
-	w = call(r, "GET", "/api/v1/deliveryTopology/"+itoa(tmsResp.Data.Result.TopologyID)+"/tmsView", "", "", "DeliveryRule.Read")
+	w = call(r, "GET", "/api/v1/deliveryTopology/h-tms-topo/tmsView", "", "", "DeliveryRule.Read")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"available":false`) {
 		t.Fatalf("expected 200 unavailable tmsView, got %d %s", w.Code, w.Body.String())
 	}
 
 	// 3. Unknown topology -> 404
-	w = call(r, "GET", "/api/v1/deliveryTopology/999999/tmsView", "", "", "DeliveryRule.Read")
+	w = call(r, "GET", "/api/v1/deliveryTopology/no-such-topo/tmsView", "", "", "DeliveryRule.Read")
 	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "TOPOLOGY_NOT_FOUND") {
 		t.Fatalf("expected 404 TOPOLOGY_NOT_FOUND, got %d %s", w.Code, w.Body.String())
 	}

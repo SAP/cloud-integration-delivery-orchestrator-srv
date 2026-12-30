@@ -300,7 +300,7 @@ func TestApplyBootstrap_Phase2InspectFailed_RollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := svc.ApplyBootstrap(context.Background(), tenant.ID, fakeJWT("u1")); err == nil {
+	if _, err := svc.ApplyBootstrap(context.Background(), tenant.Name, fakeJWT("u1")); err == nil {
 		t.Fatal("expected ApplyBootstrap to fail during Phase 2 inspect")
 	}
 
@@ -338,7 +338,7 @@ func TestApplyTmsExtension_Phase2InspectFailed_RollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := svc.ApplyTmsExtension(context.Background(), tenant.ID, fakeJWT("u1")); err == nil {
+	if _, err := svc.ApplyTmsExtension(context.Background(), tenant.Name, fakeJWT("u1")); err == nil {
 		t.Fatal("expected ApplyTmsExtension to fail during Phase 2 inspect")
 	}
 
@@ -380,7 +380,7 @@ func TestApplyBootstrap_Phase3ApplyStartFailed_RollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := svc.ApplyBootstrap(context.Background(), tenant.ID, fakeJWT("u1")); err == nil {
+	if _, err := svc.ApplyBootstrap(context.Background(), tenant.Name, fakeJWT("u1")); err == nil {
 		t.Fatal("expected ApplyBootstrap to fail in Phase 3 job creation")
 	}
 
@@ -434,7 +434,7 @@ func TestApplyTmsExtension_Phase3ApplyStartFailed_RollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := svc.ApplyTmsExtension(context.Background(), tenant.ID, fakeJWT("u1")); err == nil {
+	if _, err := svc.ApplyTmsExtension(context.Background(), tenant.Name, fakeJWT("u1")); err == nil {
 		t.Fatal("expected ApplyTmsExtension to fail in Phase 3 job creation")
 	}
 
@@ -756,7 +756,7 @@ func TestTmsExtensionBootstrap_ReselectNodeWritesNewSourceSystemId(t *testing.T)
 	}
 
 	// Step 1: Re-select TMS node to NODE_REBOUND_200.
-	if err := svc.SelectTmsNode(context.Background(), tenant.ID, 200, "NODE_REBOUND_200"); err != nil {
+	if err := svc.SelectTmsNode(context.Background(), tenant.Name, 200, "NODE_REBOUND_200"); err != nil {
 		t.Fatalf("SelectTmsNode: %v", err)
 	}
 	if err := database.First(&tenant, tenant.ID).Error; err != nil {

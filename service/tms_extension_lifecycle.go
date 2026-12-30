@@ -24,6 +24,69 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// TmsExtensionOverview represents the status card payload for a tenant's TMS extension.
+type TmsExtensionOverview struct {
+	TmsExtensionState             lifecycle.TmsExtensionState  `json:"tmsExtensionState"`
+	TmsBlockingReason             string                       `json:"tmsBlockingReason"`
+	Available                     bool                         `json:"available"`
+	AvailabilityReason            string                       `json:"availabilityReason"`
+	NodeName                      string                       `json:"nodeName"`
+	NodeID                        uint                         `json:"nodeId"`
+	CasApplicationStatus          lifecycle.PrerequisiteStatus `json:"casApplicationStatus"`
+	CasStandardStatus             lifecycle.PrerequisiteStatus `json:"casStandardStatus"`
+	CloudIntegrationDestStatus    lifecycle.PrerequisiteStatus `json:"cloudIntegrationDestStatus"`
+	ContentAssemblyDestStatus     lifecycle.PrerequisiteStatus `json:"contentAssemblyDestStatus"`
+	TransportManagementDestStatus lifecycle.PrerequisiteStatus `json:"transportManagementDestStatus"`
+	LatestJob                     *db.TenantBootstrapJob       `json:"latestJob"`
+}
+
+// GetTmsExtensionOverview builds the TMS extension status overview for a tenant
+// addressed by its immutable name.
+func (s *Service) GetTmsExtensionOverview(ctx context.Context, name string) (TmsExtensionOverview, error) {
+	var tenant db.CpiTenant
+	if err := s.DB.WithContext(ctx).Where("name = ?", name).First(&tenant).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return TmsExtensionOverview{}, fmt.Errorf("%w: %q", ErrTenantNotFound, name)
+		}
+		return TmsExtensionOverview{}, err
+	}
+
+	available := true
+	var availabilityReason string
+	if !tenant.IsOnboarded() {
+		available = false
+		availabilityReason = lifecycle.TmsReasonBaseNotReady
+	} else if s.TMS == nil {
+		available = false
+		availabilityReason = s.CentralTmsUnavailableReason(ctx)
+	} else if _, err := s.TMS.RuntimeInfo(ctx); err != nil {
+		available = false
+		availabilityReason = s.CentralTmsUnavailableReason(ctx)
+	}
+
+	var latestJob *db.TenantBootstrapJob
+	var job db.TenantBootstrapJob
+	if err := s.DB.WithContext(ctx).Where("cpi_tenant_id = ? AND layer = ?", tenant.ID, lifecycle.LayerTMS).
+		Order("created_at DESC").First(&job).Error; err == nil {
+		latestJob = &job
+	}
+
+	return TmsExtensionOverview{
+		TmsExtensionState:             tenant.TmsExtensionState,
+		TmsBlockingReason:             tenant.TmsBlockingReason,
+		Available:                     available,
+		AvailabilityReason:            availabilityReason,
+		NodeName:                      tenant.TmsSourceNodeName,
+		NodeID:                        tenant.TmsSourceNodeID,
+		CasApplicationStatus:          tenant.CasApplicationStatus,
+		CasStandardStatus:             tenant.CasStandardStatus,
+		CloudIntegrationDestStatus:    tenant.CloudIntegrationDestStatus,
+		ContentAssemblyDestStatus:     tenant.ContentAssemblyDestStatus,
+		TransportManagementDestStatus: tenant.TransportManagementDestStatus,
+		LatestJob:                     latestJob,
+	}, nil
+}
+
 // ErrTmsTransitionNotAllowed is returned when the requested TMS event
 // is not a valid transition from the tenant's current TmsState.
 var ErrTmsTransitionNotAllowed = errcode.NewConflict("TMS_TRANSITION_NOT_ALLOWED", "TMS transition not allowed")
@@ -134,7 +197,11 @@ func tmsConfigChanged(genBefore, genUnderLock uint64) bool {
 // Validates that the node exists in the current TMS system before writing,
 // preventing stale UI node lists from writing an invalid node after Central TMS
 // has been changed (R4-B). Requires TMS manager (Central TMS must be configured).
-func (s *Service) SelectTmsNode(ctx context.Context, tenantID uint, nodeID uint, nodeName string) error {
+func (s *Service) SelectTmsNode(ctx context.Context, tenantName string, nodeID uint, nodeName string) error {
+	tenantID, err := s.resolveTenantID(ctx, tenantName)
+	if err != nil {
+		return err
+	}
 	// Obtain the active TMS client AND the generation it was built from as one
 	// atomic snapshot from the manager (the runtime source of truth). We do NOT
 	// read db.CentralTmsContext here: per the core decision, no path other than
@@ -310,12 +377,12 @@ type GetCurrentNodeRoutesResult struct {
 // TmsSourceNodeID appears as either source or target.
 //
 // Returns ErrNodeNotRegistered if no TMS node has been registered yet.
-func (s *Service) GetCurrentNodeRoutes(ctx context.Context, tenantID uint) (*GetCurrentNodeRoutesResult, error) {
+func (s *Service) GetCurrentNodeRoutes(ctx context.Context, tenantName string) (*GetCurrentNodeRoutesResult, error) {
 	var tenant db.CpiTenant
-	if err := s.DB.Select("id", "tms_source_node_id", "tms_source_node_name").
-		First(&tenant, tenantID).Error; err != nil {
+	if err := s.DB.WithContext(ctx).Select("id", "tms_source_node_id", "tms_source_node_name").
+		Where("name = ?", tenantName).First(&tenant).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("GetCurrentNodeRoutes: %w (%d): %w", ErrTenantNotFound, tenantID, err)
+			return nil, fmt.Errorf("GetCurrentNodeRoutes: %w (%q): %w", ErrTenantNotFound, tenantName, err)
 		}
 		return nil, err
 	}

@@ -399,3 +399,96 @@ func TestRunDataMigrations_ConcurrentMultiInstance(t *testing.T) {
 		t.Fatalf("DataMigration count = %d, want %d", count, len(registry))
 	}
 }
+
+func TestP7ResourceNormalization(t *testing.T) {
+	database := pgServer.NewDatabase(t)
+	if err := database.AutoMigrate(
+		&CpiTenant{}, &TenantBootstrapJob{}, &DeliveryRule{},
+		&DeliveryTopology{}, &DeliveryTopologyRevision{}, &DataMigration{},
+	); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+
+	t1 := CpiTenant{
+		Name:                  "CPI Dev EU10",
+		CfApiEndpoint:         "HTTPS://API.CF.EU10.HANA.ONDEMAND.COM/",
+		CfOrg:                 "11111111-2222-3333-4444-AAAAAAAAAAAA",
+		CfSpace:               "55555555-6666-7777-8888-BBBBBBBBBBBB",
+		LifecycleState:        lifecycle.TenantReady,
+		PirApiDestinationName: "CPIDELIVERY_PIR_1",
+	}
+	t2 := CpiTenant{
+		Name:           "cpi_qa",
+		CfApiEndpoint:  "https://api.cf.eu10.hana.ondemand.com",
+		CfOrg:          "22222222-2222-3333-4444-aaaaaaaaaaaa",
+		CfSpace:        "66666666-6666-7777-8888-bbbbbbbbbbbb",
+		LifecycleState: lifecycle.TenantDraft,
+	}
+	for _, ten := range []*CpiTenant{&t1, &t2} {
+		if err := database.Create(ten).Error; err != nil {
+			t.Fatalf("create tenant %q: %v", ten.Name, err)
+		}
+	}
+
+	topo := DeliveryTopology{Name: "Prod Topology", CurrentRevision: 1}
+	if err := database.Create(&topo).Error; err != nil {
+		t.Fatal(err)
+	}
+	rev := DeliveryTopologyRevision{
+		TopologyID:     topo.ID,
+		Revision:       1,
+		DefinitionHash: "hash1",
+		Definition: TopologyDefinition{
+			Name:          "Prod Topology",
+			TransportMode: TransportModeTMS,
+			Stages: []TopologyStage{
+				{Name: "dev", Members: TopologyMembers{Tenants: []string{"CPI Dev EU10"}}},
+				{Name: "qa", Upstream: "dev", Members: TopologyMembers{Tenants: []string{"cpi_qa"}, Exclude: []string{"CPI Dev EU10"}}},
+			},
+		},
+	}
+	if err := database.Create(&rev).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	rule := DeliveryRule{Name: "Main Rule", VersionPattern: "1.*", TopologyID: &topo.ID}
+	if err := database.Create(&rule).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := RunDataMigrations(database); err != nil {
+			t.Fatalf("RunDataMigrations run %d: %v", i+1, err)
+		}
+	}
+
+	var got1, got2 CpiTenant
+	database.First(&got1, t1.ID)
+	database.First(&got2, t2.ID)
+	if got1.Name != "cpi-dev-eu10" || got1.CfApiEndpoint != "https://api.cf.eu10.hana.ondemand.com" || got1.CfOrg != "11111111-2222-3333-4444-aaaaaaaaaaaa" || got1.Revision != 1 {
+		t.Fatalf("got1 unexpected: %+v", got1)
+	}
+	if got2.Name != "cpi-qa" || got2.LifecycleState != lifecycle.TenantConfigured {
+		t.Fatalf("got2 unexpected: %+v", got2)
+	}
+
+	var gotRule DeliveryRule
+	database.First(&gotRule, rule.ID)
+	if gotRule.Name != "main-rule" || gotRule.Revision != 1 {
+		t.Fatalf("gotRule unexpected: %+v", gotRule)
+	}
+
+	var gotTopo DeliveryTopology
+	database.First(&gotTopo, topo.ID)
+	if gotTopo.Name != "prod-topology" {
+		t.Fatalf("gotTopo.Name = %q, want prod-topology", gotTopo.Name)
+	}
+	var gotRev DeliveryTopologyRevision
+	database.First(&gotRev, rev.ID)
+	if gotRev.Definition.Name != "prod-topology" ||
+		gotRev.Definition.Stages[0].Members.Tenants[0] != "cpi-dev-eu10" ||
+		gotRev.Definition.Stages[1].Members.Tenants[0] != "cpi-qa" ||
+		gotRev.Definition.Stages[1].Members.Exclude[0] != "cpi-dev-eu10" {
+		t.Fatalf("topology revision not synced: %+v", gotRev.Definition)
+	}
+}

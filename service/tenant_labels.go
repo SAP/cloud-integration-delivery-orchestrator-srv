@@ -13,18 +13,9 @@ import (
 	"sort"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/topology"
-)
-
-var (
-	ErrLabelsInvalid         = errors.New("invalid labels")
-	ErrLabelsI4Violation     = errors.New("label change would put the tenant into more than one stage of a topology")
-	ErrLabelsConfirmRequired = errors.New("label change moves the tenant across stages and requires confirm=true")
-	ErrLabelsChanged         = errors.New("the tenant's labels were changed concurrently; preview again")
 )
 
 // LabelChangeKind is how a label change moves the tenant within one topology.
@@ -79,7 +70,6 @@ type LabelPlanResult struct {
 	ExecutionChanges []LabelExecutionChange  `json:"executionChanges"`
 	Violations       []topology.Issue        `json:"violations"`
 	Warnings         []topology.Issue        `json:"warnings"`
-	RequiresConfirm  bool                    `json:"requiresConfirm"`
 }
 
 type TenantTopologyMembership struct {
@@ -130,21 +120,13 @@ func (s *Service) LabelUsage(ctx context.Context) ([]LabelUsage, error) {
 	return out, nil
 }
 
-// PlanTenantLabels computes the effect of replacing a tenant's labels on every
-// topology (P1 Decision 8): membership changes, I4 violations and warnings.
-func (s *Service) PlanTenantLabels(ctx context.Context, tenantID uint, labels map[string]string) (LabelPlanResult, error) {
-	res, _, err := s.planTenantLabels(ctx, tenantID, labels)
-	return res, err
-}
-
-// planTenantLabels is PlanTenantLabels that also returns the tenant's labels
-// the plan was computed from, so apply can check they are still current.
+// planTenantLabels computes the topology impact of replacing tenantID's labels
+// and returns the tenant's labels from the same snapshot so apply can guard
+// against concurrent edits. Callers (service/tenant.go) validate label syntax
+// before calling planTenantLabels.
 func (s *Service) planTenantLabels(ctx context.Context, tenantID uint, labels map[string]string) (LabelPlanResult, map[string]string, error) {
 	if labels == nil {
 		labels = map[string]string{}
-	}
-	if err := resource.ValidateLabels(labels); err != nil {
-		return LabelPlanResult{}, nil, fmt.Errorf("%w: %s", ErrLabelsInvalid, err.Error())
 	}
 	if err := s.ensureTenantExists(ctx, tenantID); err != nil {
 		return LabelPlanResult{}, nil, err
@@ -168,7 +150,6 @@ func (s *Service) planTenantLabels(ctx context.Context, tenantID uint, labels ma
 		res.Violations = append(res.Violations, e.violations...)
 		if e.change != nil {
 			res.Changes = append(res.Changes, *e.change)
-			res.RequiresConfirm = res.RequiresConfirm || e.change.Kind == LabelChangeMove
 		}
 		res.Warnings = append(res.Warnings, e.warnings...)
 		res.ExecutionChanges = append(res.ExecutionChanges, e.executionChanges...)
@@ -403,48 +384,11 @@ func (s *Service) ensureTenantExists(ctx context.Context, tenantID uint) error {
 	return nil
 }
 
-// ApplyTenantLabels re-plans and writes the labels. I4 violations are rejected;
-// moving across stages requires confirm. The plan reads the cTMS graph, so it
-// runs outside the transaction; the transaction only re-checks its input.
-func (s *Service) ApplyTenantLabels(ctx context.Context, tenantID uint, labels map[string]string, confirm bool, user string) (LabelPlanResult, error) {
-	res, basis, err := s.planTenantLabels(ctx, tenantID, labels)
+// TenantTopologies lists the topologies whose current revision matches the tenant
+// addressed by its immutable name.
+func (s *Service) TenantTopologies(ctx context.Context, name string) ([]TenantTopologyMembership, error) {
+	tenantID, err := s.resolveTenantID(ctx, name)
 	if err != nil {
-		return res, err
-	}
-	if len(res.Violations) > 0 {
-		return res, ErrLabelsI4Violation
-	}
-	if res.RequiresConfirm && !confirm {
-		return res, ErrLabelsConfirmRequired
-	}
-	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		return writeLabelsWithTx(tx, tenantID, basis, res.Labels, user)
-	})
-	return res, err
-}
-
-// writeLabelsWithTx replaces the tenant's labels if, under the row lock, they
-// still equal basis, the labels the I4 / confirm decision was made on. A
-// concurrent apply that committed first fails this check instead of being
-// overwritten by a decision taken on stale labels.
-func writeLabelsWithTx(tx *gorm.DB, tenantID uint, basis, labels map[string]string, user string) error {
-	var t db.CpiTenant
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "labels").First(&t, tenantID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrTenantNotFound
-		}
-		return err
-	}
-	if !maps.Equal(t.Labels, basis) {
-		return ErrLabelsChanged
-	}
-	return tx.Model(&t).Select("labels", "updated_by").
-		Updates(db.CpiTenant{Labels: labels, UpdatedBy: user}).Error
-}
-
-// TenantTopologies lists the topologies whose current revision matches the tenant.
-func (s *Service) TenantTopologies(ctx context.Context, tenantID uint) ([]TenantTopologyMembership, error) {
-	if err := s.ensureTenantExists(ctx, tenantID); err != nil {
 		return nil, err
 	}
 	tops, env, err := s.topologiesWithEnv(ctx)
@@ -469,6 +413,48 @@ func (s *Service) TenantTopologies(ctx context.Context, tenantID uint) ([]Tenant
 		}
 	}
 	return out, nil
+}
+
+// previewLabelsForNewTenant computes I4 violations, membership joins and warnings
+// for a tenant being created with non-empty labels, reusing the exact same
+// topology.Resolve path as label updates (RFC 032 P7 Decision 3 / F7).
+func (s *Service) previewLabelsForNewTenant(ctx context.Context, tenantName string, labels map[string]string) (LabelPlanResult, error) {
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	res := LabelPlanResult{
+		Labels:           labels,
+		Changes:          []LabelMembershipChange{},
+		ExecutionChanges: []LabelExecutionChange{},
+		Violations:       []topology.Issue{},
+		Warnings:         []topology.Issue{},
+	}
+	if len(labels) == 0 {
+		return res, nil
+	}
+	tops, envBefore, err := s.topologiesWithEnv(ctx)
+	if err != nil {
+		return res, err
+	}
+	envAfter := envBefore
+	envAfter.Tenants = maps.Clone(envBefore.Tenants)
+	envAfter.Tenants[0] = topology.TenantInfo{
+		ID:             0,
+		Name:           tenantName,
+		Labels:         labels,
+		LifecycleState: "configured",
+	}
+	for _, t := range tops {
+		e := labelEffectOn(t, envBefore, envAfter, 0, tenantName)
+		res.Violations = append(res.Violations, e.violations...)
+		if e.change != nil {
+			res.Changes = append(res.Changes, *e.change)
+		}
+		res.Warnings = append(res.Warnings, e.warnings...)
+		res.ExecutionChanges = append(res.ExecutionChanges, e.executionChanges...)
+	}
+	res.Warnings = append(res.Warnings, newValueWarnings(envBefore, 0, labels)...)
+	return res, nil
 }
 
 func sortedLabelKeys(m map[string]string) []string {

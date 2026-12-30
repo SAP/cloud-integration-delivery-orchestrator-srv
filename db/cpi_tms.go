@@ -74,16 +74,18 @@ type CpiTenant struct {
 
 	// ── Identity ────────────────────────────────────────────────────────────────────
 
-	// Name is the human-readable identifier used by API consumers and UI.
+	// Name is the immutable human-readable identifier used by API consumers and UI
+	// (RFC 032 D31, P7 Decision 1).
 	Name      string `gorm:"uniqueIndex:ux_cpi_tenants_name,where:deleted_at IS NULL"`
+	Revision  int    `gorm:"not null;default:1"`
 	CreatedBy string
 	UpdatedBy string
 
 	// Labels are free-form key/value pairs matched by topology stage selectors
-	// (RFC 032 D7). Written only through the label apply endpoint; nil means none.
+	// (RFC 032 D7). Written only through the unified tenant declarative write path; nil means none.
 	Labels map[string]string `gorm:"serializer:json"`
 
-	// ── CF Identity ─────────────────────────────────────────────────────────────────
+	// ── CF Identity (immutable after creation, RFC 032 D32 / P7) ────────────────────
 
 	CfApiEndpoint string `gorm:"uniqueIndex:ux_cf_identity,where:deleted_at IS NULL"`
 	CfOrg         string `gorm:"uniqueIndex:ux_cf_identity,where:deleted_at IS NULL"`
@@ -100,7 +102,7 @@ type CpiTenant struct {
 	//
 	// TMS readiness is tracked separately by TmsExtensionState.
 	// Only the service layer (TransitionLifecycle) may write this field.
-	LifecycleState lifecycle.TenantLifecycleState `gorm:"default:'draft'"`
+	LifecycleState lifecycle.TenantLifecycleState `gorm:"default:'configured'"`
 
 	// BlockingReason stores the most critical current obstacle as a machine-readable code.
 	// Only represents base bootstrap (LifecycleState) reasons.

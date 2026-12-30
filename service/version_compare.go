@@ -127,7 +127,7 @@ func (s *Service) resolveVersionCompareScope(ctx context.Context, rule *db.Deliv
 	if rule == nil || rule.TopologyID == nil || *rule.TopologyID == 0 {
 		return versionCompareScope{}, ErrRuleNoTopology
 	}
-	cur, err := s.loadTopology(ctx, *rule.TopologyID)
+	cur, err := s.loadCurrentTopology(ctx, "id = ?", *rule.TopologyID)
 	if err != nil {
 		if errors.Is(err, ErrTopologyNotFound) {
 			return versionCompareScope{}, fmt.Errorf("%w: %w", ErrBoundTopologyDeleted, err)

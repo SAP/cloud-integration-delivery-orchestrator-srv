@@ -1,171 +1,73 @@
 package handler
 
+// delivery_rule.go — declarative DeliveryRule HTTP endpoints (RFC 032 P7 Decisions 1, 2, 5, 6).
+// Zero handler DTOs, zero direct h.db access; service returns canonical service.DeliveryRule
+// and resource.WriteResult[service.DeliveryRule] directly.
+//
+//	GET    /api/v1/deliveryRule                                         — list
+//	GET    /api/v1/deliveryRule/:name                                   — detail
+//	GET    /api/v1/deliveryRule/:name/export                            — YAML export
+//	POST   /api/v1/deliveryRule?dryRun=                                 — create (JSON or YAML)
+//	PUT    /api/v1/deliveryRule/:name?baseRevision=&allowMissing=&dryRun= — update / upsert
+//	DELETE /api/v1/deliveryRule/:name                                   — soft delete (204)
+//	GET    /api/v1/counts/deliveryRule                                  — count
+
 import (
-	"errors"
-	"fmt"
-	"strconv"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 )
 
-func (h *Handler) RuleCheck(c *gin.Context) {
-	var req OpsRequest
-	if err := c.ShouldBindBodyWithJSON(&req); err != nil {
-		Fail(c, 400, err.Error())
-		return
-	}
-	if req.DeliveryRequestID == 0 {
-		Fail(c, 400, "missing deliveryRequestID")
-		return
-	}
-	dr, err := h.svc.QueryDrWithAssociations(req.DeliveryRequestID)
-	if err != nil {
-		FailErr(c, err)
-		return
-	}
-	rule, err := h.svc.GetDeliveryRuleWithAcc(dr.DeliveryRuleID)
-	if err != nil {
-		FailErr(c, err)
-		return
-	}
-	targetTenants, err := h.svc.ResolvedTopologyTenants(c.Request.Context(), dr.ResolvedTopology, false)
-	if err != nil {
-		FailErr(c, err)
-		return
-	}
-	for i := range req.Ops {
-		op := &req.Ops[i]
-		if err := h.svc.DeliveryRuleCheck(c.Request.Context(), op, &rule, targetTenants); err != nil {
-			Fail(c, 400, err.Error())
-			return
-		}
-	}
-	OK(c, "delivery rule check passed")
+const (
+	ruleSchemaVersion = 1
+	kindDeliveryRule  = "DeliveryRule"
+)
+
+var ruleDecodeCodes = resourceDecodeCodes{
+	TooLarge:      "RULE_BODY_TOO_LARGE",
+	ParseError:    "RULE_PARSE_ERROR",
+	DocumentCount: "RULE_DOCUMENT_COUNT_INVALID",
+	Invalid:       "RULE_INVALID",
 }
 
-// Create or update (upsert)
-func (h *Handler) UpsertDeliveryRule(ctx *gin.Context) {
-	var input db.DeliveryRule
-	if err := ctx.ShouldBindJSON(&input); err != nil {
-		Fail(ctx, 400, err.Error())
-		return
-	}
-	if input.Name == "" {
-		Fail(ctx, 400, "rule name cannot be empty")
-		return
-	}
-	if input.VersionPattern == "" {
-		Fail(ctx, 400, "VersionPattern cannot be empty")
-		return
-	}
-	// Compile VersionPattern via the service layer (glob syntax check).
-	if err := service.CompileVersionPattern(input.VersionPattern); err != nil {
-		Fail(ctx, 400, err.Error())
-		return
-	}
-	if input.TopologyID == nil || *input.TopologyID == 0 {
-		FailCode(ctx, 400, "TOPOLOGY_REQUIRED", "topology is required")
-		return
-	}
-
-	user := service.UserID(ctx)
-	var saved db.DeliveryRule
-
-	errNotFound := errors.New("delivery rule not found")
-	errTopologyNotFound := errors.New("topology not found")
-
-	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		var topo db.DeliveryTopology
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&topo, *input.TopologyID).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return errTopologyNotFound
-			}
-			return err
-		}
-
-		if input.ID == 0 {
-			saved = db.DeliveryRule{
-				Name:           input.Name,
-				VersionPattern: input.VersionPattern,
-				TopologyID:     input.TopologyID,
-				SkipApprove:    input.SkipApprove,
-				RequireJira:    input.RequireJira,
-				Active:         input.Active,
-				CreatedBy:      user,
-				UpdatedBy:      user,
-			}
-			if err := tx.Create(&saved).Error; err != nil {
-				return err
-			}
-		} else {
-			if err := tx.First(&saved, input.ID).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return errNotFound
-				}
-				return err
-			}
-			if err := tx.Model(&saved).Updates(map[string]any{
-				"name":            input.Name,
-				"version_pattern": input.VersionPattern,
-				"topology_id":     *input.TopologyID,
-				"skip_approve":    input.SkipApprove,
-				"require_jira":    input.RequireJira,
-				"active":          input.Active,
-				"updated_by":      user,
-			}).Error; err != nil {
-				return err
-			}
-			if err := tx.First(&saved, saved.ID).Error; err != nil {
-				return err
-			}
-		}
-		saved.Topology = &topo
-		return nil
-	}); err != nil {
-		switch {
-		case errors.Is(err, errTopologyNotFound):
-			FailCode(ctx, 400, "TOPOLOGY_NOT_FOUND", fmt.Sprintf("topology %d not found or has been deleted", *input.TopologyID))
-		case errors.Is(err, errNotFound):
-			Fail(ctx, 404, fmt.Sprintf("delivery rule %d not found", input.ID))
-		case db.IsUniqueViolation(err):
-			// Unique constraint violation on Name (Postgres 23505) → 409 conflict.
-			// Guards against duplicate rules created by rapid double-submit.
-			FailCode(ctx, 409, "RULE_NAME_EXISTS", fmt.Sprintf("delivery rule name %q already exists", input.Name))
-		default:
-			Fail(ctx, 500, err.Error())
-		}
-		return
-	}
-
-	OK(ctx, saved)
+func bindRuleDoc(ctx *gin.Context, dryRun bool) (service.DeliveryRuleDefinition, []resource.Issue, bool) {
+	doc, warnings, ok := bindResourceDocument(
+		ctx,
+		ruleDecodeCodes,
+		kindDeliveryRule,
+		ruleSchemaVersion,
+		func(d resource.Document[service.DeliveryRuleDefinition]) bool {
+			return d.SchemaVersion == 0 && d.Kind == "" && d.Spec.Name == "" &&
+				len(d.Spec.Labels) == 0 && d.Spec.Topology == "" && d.Spec.VersionPattern == "" &&
+				!d.Spec.Active && !d.Spec.SkipApprove && !d.Spec.RequireJira
+		},
+		func(d resource.Document[service.DeliveryRuleDefinition]) (string, int) { return d.Kind, d.SchemaVersion },
+		dryRun,
+		nil,
+	)
+	return doc.Spec, warnings, ok
 }
 
-// List all
 func (h *Handler) GetDeliveryRules(ctx *gin.Context) {
-	var rules []db.DeliveryRule
-	if err := h.db.
-		Preload("Topology").
-		Find(&rules).Error; err != nil {
-		Fail(ctx, 500, err.Error())
+	rules, err := h.svc.ListDeliveryRules(ctx.Request.Context())
+	if err != nil {
+		FailErr(ctx, err)
 		return
 	}
 	OK(ctx, rules)
 }
 
-// Get by id
 func (h *Handler) GetDeliveryRule(ctx *gin.Context) {
-	idStr := ctx.Param("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		Fail(ctx, 400, "invalid id")
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "rule name is required")
 		return
 	}
-	rule, err := h.svc.GetDeliveryRuleWithAcc(uint(id))
+	rule, err := h.svc.GetDeliveryRule(ctx.Request.Context(), name)
 	if err != nil {
 		FailErr(ctx, err)
 		return
@@ -173,26 +75,84 @@ func (h *Handler) GetDeliveryRule(ctx *gin.Context) {
 	OK(ctx, rule)
 }
 
-// Delete by id
-func (h *Handler) DeleteDeliveryRule(ctx *gin.Context) {
-	idStr := ctx.Param("id")
-	id, err := strconv.Atoi(idStr)
+func (h *Handler) ExportDeliveryRule(ctx *gin.Context) {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "rule name is required")
+		return
+	}
+	rule, err := h.svc.GetDeliveryRule(ctx.Request.Context(), name)
 	if err != nil {
-		Fail(ctx, 400, "invalid id")
+		FailErr(ctx, err)
 		return
 	}
-	if err := h.db.Delete(&db.DeliveryRule{}, id).Error; err != nil {
-		Fail(ctx, 500, err.Error())
-		return
-	}
-	OK(ctx, id)
+	writeYAMLDownload(ctx, resource.NewDocument(ruleSchemaVersion, kindDeliveryRule, service.DeliveryRuleDefinitionOf(rule)), rule.Name)
 }
 
-func (h *Handler) DeliveryRuleCounts(ctx *gin.Context) {
-	var res StatusCount
-	if err := h.db.Model(&db.DeliveryRule{}).Count(&res.Total).Error; err != nil {
-		Fail(ctx, 500, err.Error())
+func (h *Handler) CreateDeliveryRule(ctx *gin.Context) {
+	dryRun := ctx.Query("dryRun") == "true"
+	def, decodeWarnings, ok := bindRuleDoc(ctx, dryRun)
+	if !ok {
+		return
+	}
+	res, err := h.svc.CreateDeliveryRule(ctx.Request.Context(), def, service.UserID(ctx), dryRun)
+	res.Warnings = append(decodeWarnings, res.Warnings...)
+	if err != nil {
+		if len(res.Violations) > 0 {
+			FailErr(ctx, errcode.WithDetails(err, res))
+		} else {
+			FailErr(ctx, err)
+		}
 		return
 	}
 	OK(ctx, res)
+}
+
+func (h *Handler) UpdateDeliveryRule(ctx *gin.Context) {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "rule name is required")
+		return
+	}
+	opts, ok := parseResourceWriteOpts(ctx)
+	if !ok {
+		return
+	}
+	def, decodeWarnings, ok := bindRuleDoc(ctx, opts.DryRun)
+	if !ok {
+		return
+	}
+	res, err := h.svc.UpdateDeliveryRule(ctx.Request.Context(), name, opts, def, service.UserID(ctx))
+	res.Warnings = append(decodeWarnings, res.Warnings...)
+	if err != nil {
+		if len(res.Violations) > 0 || res.Resource != nil {
+			FailErr(ctx, errcode.WithDetails(err, res))
+		} else {
+			FailErr(ctx, err)
+		}
+		return
+	}
+	OK(ctx, res)
+}
+
+func (h *Handler) DeleteDeliveryRule(ctx *gin.Context) {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "rule name is required")
+		return
+	}
+	if err := h.svc.DeleteDeliveryRule(ctx.Request.Context(), name, service.UserID(ctx)); err != nil {
+		FailErr(ctx, err)
+		return
+	}
+	NoContent(ctx)
+}
+
+func (h *Handler) DeliveryRuleCounts(ctx *gin.Context) {
+	total, err := h.svc.CountDeliveryRules(ctx.Request.Context())
+	if err != nil {
+		FailErr(ctx, err)
+		return
+	}
+	OK(ctx, StatusCount{Total: total})
 }

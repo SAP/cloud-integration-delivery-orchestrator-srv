@@ -239,7 +239,7 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 	}
 	if len(newOpIDs) > 0 {
 		go func() {
-			s.GenerateTransportRequest(context.WithoutCancel(ctx), sourceTenant.ID, drID, newOpIDs)
+			s.GenerateTransportRequest(context.WithoutCancel(ctx), sourceTenant.Name, drID, newOpIDs)
 		}()
 	}
 

@@ -66,7 +66,7 @@ func TestSelectTmsNode_FromBootstrapped_ResetsToNodeConfirmed(t *testing.T) {
 		t.Fatalf("create tenant: %v", err)
 	}
 
-	if err := svc.SelectTmsNode(t.Context(), tenant.ID, 200, "new-node"); err != nil {
+	if err := svc.SelectTmsNode(t.Context(), tenant.Name, 200, "new-node"); err != nil {
 		t.Fatalf("SelectTmsNode: %v", err)
 	}
 
@@ -109,7 +109,7 @@ func TestSelectTmsNode_FromNodeConfirmed_Succeeds(t *testing.T) {
 		t.Fatalf("create tenant: %v", err)
 	}
 
-	if err := svc.SelectTmsNode(t.Context(), tenant.ID, 2, "second-pick"); err != nil {
+	if err := svc.SelectTmsNode(t.Context(), tenant.Name, 2, "second-pick"); err != nil {
 		t.Fatalf("SelectTmsNode: %v", err)
 	}
 
@@ -150,7 +150,7 @@ func TestSelectTmsNode_RejectsInvalidNode(t *testing.T) {
 	}
 
 	// Valid node should succeed.
-	if err := svc.SelectTmsNode(t.Context(), tenant.ID, 100, "valid-node"); err != nil {
+	if err := svc.SelectTmsNode(t.Context(), tenant.Name, 100, "valid-node"); err != nil {
 		t.Fatalf("SelectTmsNode with valid node: %v", err)
 	}
 	var got db.CpiTenant
@@ -160,7 +160,7 @@ func TestSelectTmsNode_RejectsInvalidNode(t *testing.T) {
 	}
 
 	// Invalid node (wrong ID) should be rejected.
-	if err := svc.SelectTmsNode(t.Context(), tenant.ID, 999, "nonexistent"); err == nil {
+	if err := svc.SelectTmsNode(t.Context(), tenant.Name, 999, "nonexistent"); err == nil {
 		t.Fatal("expected error for nonexistent node, got nil")
 	}
 	// Verify node fields unchanged.
@@ -170,7 +170,7 @@ func TestSelectTmsNode_RejectsInvalidNode(t *testing.T) {
 	}
 
 	// Mismatched name (ID exists but name differs) should be rejected.
-	if err := svc.SelectTmsNode(t.Context(), tenant.ID, 100, "wrong-name"); err == nil {
+	if err := svc.SelectTmsNode(t.Context(), tenant.Name, 100, "wrong-name"); err == nil {
 		t.Fatal("expected error for name mismatch, got nil")
 	}
 }
@@ -212,7 +212,7 @@ func TestSelectTmsNode_ConcurrentReconfigure_Invariant(t *testing.T) {
 		var selErr error
 		go func() {
 			defer wg.Done()
-			selErr = svc.SelectTmsNode(context.Background(), tenant.ID, 200, "new-node")
+			selErr = svc.SelectTmsNode(context.Background(), tenant.Name, 200, "new-node")
 		}()
 		go func() {
 			defer wg.Done()
@@ -347,7 +347,7 @@ func TestSelectTmsNode_RejectsTmsSvcNil(t *testing.T) {
 	}
 
 	// Should be rejected — no TMS configured.
-	if err := svc.SelectTmsNode(t.Context(), tenant.ID, 42, "any-node"); err == nil {
+	if err := svc.SelectTmsNode(t.Context(), tenant.Name, 42, "any-node"); err == nil {
 		t.Fatal("expected error when TmsSvc is nil, got nil")
 	}
 	// Verify node fields unchanged.
@@ -443,7 +443,7 @@ func TestApplyBootstrap_RejectsWhenTmsBootstrapping(t *testing.T) {
 	}
 
 	// ApplyBootstrap should fail because TMS extension is bootstrapping.
-	_, err := svc.ApplyBootstrap(t.Context(), tenant.ID, "fake-cf-token")
+	_, err := svc.ApplyBootstrap(t.Context(), tenant.Name, "fake-cf-token")
 	if err == nil {
 		t.Fatal("expected error when TMS extension is bootstrapping, got nil")
 	}
@@ -470,7 +470,7 @@ func TestApplyTmsExtension_RejectsWhenNotOnboarded(t *testing.T) {
 	// Seed Central TMS so that's not the blocking reason
 	database.Create(&db.CentralTmsContext{TmsApiDestinationName: "tms-dest"})
 
-	_, err := svc.ApplyTmsExtension(t.Context(), tenant.ID, "fake-cf-token")
+	_, err := svc.ApplyTmsExtension(t.Context(), tenant.Name, "fake-cf-token")
 	if err == nil {
 		t.Fatal("expected error when tenant not onboarded, got nil")
 	}
@@ -500,7 +500,7 @@ func TestApplyTmsExtension_NoCentralTms_StartsButFailsAsync(t *testing.T) {
 
 	// No CentralTmsContext seeded. ApplyTmsExtension should NOT reject synchronously —
 	// it transitions to bootstrapping and the goroutine handles the failure.
-	_, err := svc.ApplyTmsExtension(t.Context(), tenant.ID, "fake-cf-token")
+	_, err := svc.ApplyTmsExtension(t.Context(), tenant.Name, "fake-cf-token")
 	// The call may fail (goroutine tries to build inspector with bad token)
 	// or succeed (goroutine launched). Either way, verify the tenant entered bootstrapping.
 	_ = err
@@ -532,7 +532,7 @@ func TestApplyTmsExtension_PreservesLifecycleOnFailure(t *testing.T) {
 	database.Create(&db.CentralTmsContext{TmsApiDestinationName: "tms-dest"})
 
 	// ApplyTmsExtension will fail during inspect (no real CF), but LifecycleState should stay ready.
-	_, err := svc.ApplyTmsExtension(t.Context(), tenant.ID, "bad-token")
+	_, err := svc.ApplyTmsExtension(t.Context(), tenant.Name, "bad-token")
 	if err == nil {
 		t.Log("ApplyTmsExtension succeeded unexpectedly (mock might handle it); checking lifecycle anyway")
 	}
@@ -568,7 +568,7 @@ func TestApplyBootstrap_PreservesTmsExtensionState(t *testing.T) {
 
 	// ApplyBootstrap will fail after Phase 1 (readying claim succeeds) because
 	// there's no real CF client. But TmsExtensionState should be untouched.
-	_, _ = svc.ApplyBootstrap(t.Context(), tenant.ID, "bad-cf-token")
+	_, _ = svc.ApplyBootstrap(t.Context(), tenant.Name, "bad-cf-token")
 
 	var got db.CpiTenant
 	database.First(&got, tenant.ID)
@@ -604,7 +604,7 @@ func TestApplyBootstrap_ResetsOnlyBasePrereqs(t *testing.T) {
 
 	// ApplyBootstrap will fail (no CF client). Phase 1 claims readying,
 	// Phase 2 fails → prereqs should NOT be reset (§2.1.1: reset is Phase 3).
-	_, _ = svc.ApplyBootstrap(t.Context(), tenant.ID, "bad-cf-token")
+	_, _ = svc.ApplyBootstrap(t.Context(), tenant.Name, "bad-cf-token")
 
 	var got db.CpiTenant
 	database.First(&got, tenant.ID)
@@ -641,7 +641,7 @@ func TestResetTmsExtension_BlockedByBootstrapping(t *testing.T) {
 	}
 	database.Create(&tenant)
 
-	err := svc.ResetTmsExtension(tenant.ID)
+	err := svc.ResetTmsExtension(t.Context(), tenant.Name)
 	if err == nil {
 		t.Fatal("expected error for reset from bootstrapping, got nil")
 	}
@@ -672,7 +672,7 @@ func TestResetBootstrap_BlockedByReadying(t *testing.T) {
 	}
 	database.Create(&tenant)
 
-	err := svc.ResetBootstrap(tenant.ID)
+	err := svc.ResetBootstrap(t.Context(), tenant.Name)
 	if err == nil {
 		t.Fatal("expected error for reset from readying, got nil")
 	}
@@ -701,7 +701,7 @@ func TestResetBootstrap_BlockedByDraft(t *testing.T) {
 	}
 	database.Create(&tenant)
 
-	err := svc.ResetBootstrap(tenant.ID)
+	err := svc.ResetBootstrap(t.Context(), tenant.Name)
 	if err == nil {
 		t.Fatal("expected error for reset from draft, got nil")
 	}
@@ -730,7 +730,7 @@ func TestResetTmsExtension_FromNodeConfirmed(t *testing.T) {
 	}
 	database.Create(&tenant)
 
-	if err := svc.ResetTmsExtension(tenant.ID); err != nil {
+	if err := svc.ResetTmsExtension(t.Context(), tenant.Name); err != nil {
 		t.Fatalf("ResetTmsExtension: %v", err)
 	}
 
@@ -782,7 +782,7 @@ func TestResetBootstrap_FromConfigured(t *testing.T) {
 	}
 	database.Create(&tenant)
 
-	if err := svc.ResetBootstrap(tenant.ID); err != nil {
+	if err := svc.ResetBootstrap(t.Context(), tenant.Name); err != nil {
 		t.Fatalf("ResetBootstrap: %v", err)
 	}
 
@@ -830,7 +830,7 @@ func TestResetBootstrap_FromReady(t *testing.T) {
 	}
 	database.Create(&tenant)
 
-	if err := svc.ResetBootstrap(tenant.ID); err != nil {
+	if err := svc.ResetBootstrap(t.Context(), tenant.Name); err != nil {
 		t.Fatalf("ResetBootstrap from ready: %v", err)
 	}
 
@@ -863,7 +863,7 @@ func TestResetTmsExtension_FromBootstrapped(t *testing.T) {
 	}
 	database.Create(&tenant)
 
-	if err := svc.ResetTmsExtension(tenant.ID); err != nil {
+	if err := svc.ResetTmsExtension(t.Context(), tenant.Name); err != nil {
 		t.Fatalf("ResetTmsExtension from bootstrapped: %v", err)
 	}
 
@@ -894,7 +894,7 @@ func TestApplyTmsExtension_RejectsWhenBaseReadying(t *testing.T) {
 	database.Create(&tenant)
 	database.Create(&db.CentralTmsContext{TmsApiDestinationName: "tms-dest"})
 
-	_, err := svc.ApplyTmsExtension(t.Context(), tenant.ID, "fake-cf-token")
+	_, err := svc.ApplyTmsExtension(t.Context(), tenant.Name, "fake-cf-token")
 	if err == nil {
 		t.Fatal("expected error when BASE is readying, got nil")
 	}
@@ -991,7 +991,7 @@ func TestSelectTmsNode_FromBootstrapped_SetsR2Fields(t *testing.T) {
 	}
 	database.Create(&tenant)
 
-	if err := svc.SelectTmsNode(t.Context(), tenant.ID, 200, "new-node"); err != nil {
+	if err := svc.SelectTmsNode(t.Context(), tenant.Name, 200, "new-node"); err != nil {
 		t.Fatalf("SelectTmsNode: %v", err)
 	}
 
@@ -1306,7 +1306,7 @@ func TestResetBootstrap_InvalidatesCpiClientOnSuccess(t *testing.T) {
 		Logger: zap.NewNop().Sugar(),
 	}
 
-	if err := svc.ResetBootstrap(tenant.ID); err != nil {
+	if err := svc.ResetBootstrap(t.Context(), tenant.Name); err != nil {
 		t.Fatalf("ResetBootstrap: %v", err)
 	}
 
@@ -1354,7 +1354,7 @@ func TestResetTmsExtension_InvalidatesCasClientOnSuccess(t *testing.T) {
 		Logger: zap.NewNop().Sugar(),
 	}
 
-	if err := svc.ResetTmsExtension(tenant.ID); err != nil {
+	if err := svc.ResetTmsExtension(t.Context(), tenant.Name); err != nil {
 		t.Fatalf("ResetTmsExtension: %v", err)
 	}
 
@@ -1407,16 +1407,16 @@ func TestSelectTmsNode_EnforcesOneToOneNodeBinding(t *testing.T) {
 	}
 
 	// 1. Tenant A binds node 501; re-selecting its own node 501 is allowed.
-	if err := svc.SelectTmsNode(context.Background(), tA.ID, 501, "N-501"); err != nil {
+	if err := svc.SelectTmsNode(context.Background(), tA.Name, 501, "N-501"); err != nil {
 		t.Fatalf("tenant A select 501: %v", err)
 	}
-	if err := svc.SelectTmsNode(context.Background(), tA.ID, 501, "N-501"); err != nil {
+	if err := svc.SelectTmsNode(context.Background(), tA.Name, 501, "N-501"); err != nil {
 		t.Fatalf("tenant A re-select own 501: %v", err)
 	}
 
 	// 2. Tenant B trying to bind node 501 is rejected with ErrTmsNodeAlreadyBound
 	//    naming tenant A, and tenant B remains completely unchanged.
-	err := svc.SelectTmsNode(context.Background(), tB.ID, 501, "N-501")
+	err := svc.SelectTmsNode(context.Background(), tB.Name, 501, "N-501")
 	if !errors.Is(err, ErrTmsNodeAlreadyBound) || !strings.Contains(err.Error(), "node-owner-a") {
 		t.Fatalf("expected ErrTmsNodeAlreadyBound naming node-owner-a, got %v", err)
 	}
@@ -1433,10 +1433,10 @@ func TestSelectTmsNode_EnforcesOneToOneNodeBinding(t *testing.T) {
 	}
 
 	// 4. Tenant A switches to 502 -> node 501 is freed and tenant B can bind it.
-	if err := svc.SelectTmsNode(context.Background(), tA.ID, 502, "N-502"); err != nil {
+	if err := svc.SelectTmsNode(context.Background(), tA.Name, 502, "N-502"); err != nil {
 		t.Fatalf("tenant A switch to 502: %v", err)
 	}
-	if err := svc.SelectTmsNode(context.Background(), tB.ID, 501, "N-501"); err != nil {
+	if err := svc.SelectTmsNode(context.Background(), tB.Name, 501, "N-501"); err != nil {
 		t.Fatalf("tenant B bind freed 501: %v", err)
 	}
 
@@ -1454,7 +1454,7 @@ func TestSelectTmsNode_EnforcesOneToOneNodeBinding(t *testing.T) {
 	if err := database.Create(&tC).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.SelectTmsNode(context.Background(), tC.ID, 501, "N-501"); err != nil {
+	if err := svc.SelectTmsNode(context.Background(), tC.Name, 501, "N-501"); err != nil {
 		t.Fatalf("tenant C bind 501 after tenant B soft-delete: %v", err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 )
 
 func TestCreateDr_GeneratesResolvedTopologyAndGetAllDrOmitsIt(t *testing.T) {
@@ -37,16 +38,12 @@ func TestCreateDr_GeneratesResolvedTopologyAndGetAllDrOmitsIt(t *testing.T) {
 		t.Fatalf("create topology: %d %s", w.Code, w.Body.String())
 	}
 	var topoResp struct {
-		Data struct {
-			Result struct {
-				TopologyID uint `json:"topologyId"`
-			} `json:"result"`
-		} `json:"data"`
+		Data service.TopologyWriteResult `json:"data"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &topoResp); err != nil {
 		t.Fatal(err)
 	}
-	topoID := topoResp.Data.Result.TopologyID
+	topoID := topoResp.Data.Resource.ID
 
 	boundRule := db.DeliveryRule{Name: "bound-dr-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 	if err := database.Create(&boundRule).Error; err != nil {
@@ -103,14 +100,10 @@ func TestPhase3_UpdateDrRuleImmutable_RefreshPlan_AndApproveContentSeq(t *testin
 		t.Fatalf("create topology: %d %s", w.Code, w.Body.String())
 	}
 	var topoResp struct {
-		Data struct {
-			Result struct {
-				TopologyID uint `json:"topologyId"`
-			} `json:"result"`
-		} `json:"data"`
+		Data service.TopologyWriteResult `json:"data"`
 	}
 	json.Unmarshal(w.Body.Bytes(), &topoResp)
-	topoID := topoResp.Data.Result.TopologyID
+	topoID := topoResp.Data.Resource.ID
 
 	rule1 := db.DeliveryRule{Name: "p3-h-rule1", VersionPattern: "*", TopologyID: &topoID, Active: true}
 	rule2 := db.DeliveryRule{Name: "p3-h-rule2", VersionPattern: "*", TopologyID: &topoID, Active: true}
@@ -193,7 +186,7 @@ func TestPhase3_UpdateDrRuleImmutable_RefreshPlan_AndApproveContentSeq(t *testin
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "DR_FROZEN") {
 		t.Fatalf("UpdateDr on approved DR must return 409 DR_FROZEN, got %d %s", w.Code, w.Body.String())
 	}
-	w = call(r, "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/generateTR", updated.SourceTenantID), "application/json",
+	w = call(r, "POST", "/api/v1/cpiTenant/h-src/generateTR", "application/json",
 		fmt.Sprintf(`{"deliveryRequestID":%d,"artifactOperationIDs":[%d]}`, drID, op.ID), scopes)
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "DR_FROZEN") {
 		t.Fatalf("generateTR on approved DR must return 409 DR_FROZEN, got %d %s", w.Code, w.Body.String())
@@ -211,7 +204,7 @@ func TestPhase3_UpdateDrRuleImmutable_RefreshPlan_AndApproveContentSeq(t *testin
 
 	// 8. R2-H2: HandleGenTR rejects unknown DR (404) and CANCELED DR (400 DR_NOT_MUTABLE),
 	//    and passing a frozen DR's op ID under a draft DR never mutates the frozen DR's op.
-	w = call(r, "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/generateTR", updated.SourceTenantID), "application/json",
+	w = call(r, "POST", "/api/v1/cpiTenant/h-src/generateTR", "application/json",
 		fmt.Sprintf(`{"deliveryRequestID":999999,"artifactOperationIDs":[%d]}`, op.ID), scopes)
 	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "DR_NOT_FOUND") {
 		t.Fatalf("generateTR on unknown DR must return 404 DR_NOT_FOUND, got %d %s", w.Code, w.Body.String())
@@ -222,7 +215,7 @@ func TestPhase3_UpdateDrRuleImmutable_RefreshPlan_AndApproveContentSeq(t *testin
 		AggregateStatus: lifecycle.AggPending,
 	}
 	database.Create(&draftDR)
-	w = call(r, "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/generateTR", updated.SourceTenantID), "application/json",
+	w = call(r, "POST", "/api/v1/cpiTenant/h-src/generateTR", "application/json",
 		fmt.Sprintf(`{"deliveryRequestID":%d,"artifactOperationIDs":[%d]}`, draftDR.ID, op.ID), scopes)
 	if w.Code == http.StatusOK {
 		t.Fatalf("generateTR with foreign op must not succeed, got %d %s", w.Code, w.Body.String())
@@ -239,7 +232,7 @@ func TestPhase3_UpdateDrRuleImmutable_RefreshPlan_AndApproveContentSeq(t *testin
 	database.Create(&canceledDR)
 	canceledOp := db.ArtifactTenantOperation{DeliveryRequestID: canceledDR.ID, TenantID: updated.SourceTenantID, ArtifactTechID: "art-c"}
 	database.Create(&canceledOp)
-	w = call(r, "POST", fmt.Sprintf("/api/v1/cpiTenant/%d/generateTR", updated.SourceTenantID), "application/json",
+	w = call(r, "POST", "/api/v1/cpiTenant/h-src/generateTR", "application/json",
 		fmt.Sprintf(`{"deliveryRequestID":%d,"artifactOperationIDs":[%d]}`, canceledDR.ID, canceledOp.ID), scopes)
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "DR_NOT_MUTABLE") {
 		t.Fatalf("generateTR on CANCELED DR must return 400 DR_NOT_MUTABLE, got %d %s", w.Code, w.Body.String())

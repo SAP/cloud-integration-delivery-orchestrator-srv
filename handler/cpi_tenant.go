@@ -1,217 +1,163 @@
 package handler
 
+// cpi_tenant.go — declarative CpiTenant HTTP endpoints (RFC 032 P7 Decisions 1–5).
+// Mirrors DeliveryRule & DeliveryTopology (zero handler DTOs, zero h.db access).
+//
+//	GET    /api/v1/cpiTenant                                            — list
+//	GET    /api/v1/cpiTenant/:name                                      — detail
+//	GET    /api/v1/cpiTenant/:name/export                               — YAML export
+//	POST   /api/v1/cpiTenant?dryRun=                                    — create (JSON or YAML)
+//	PUT    /api/v1/cpiTenant/:name?baseRevision=&allowMissing=&dryRun=  — update / upsert (JSON or YAML)
+//	DELETE /api/v1/cpiTenant/:name                                      — soft delete (204)
+//	GET    /api/v1/counts/cpiTenant                                     — count
+
 import (
-	"errors"
-	"fmt"
-	"strconv"
-	"strings"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tenant"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 )
 
-// UpsertCpiTenant creates or updates a CpiTenant.
-//
-// Create semantics (ID == 0):
-//   - Creates a DRAFT placeholder with Name only (labels are ignored, P1 Decision 8); 409 if the name is taken.
-//
-// Update semantics (ID > 0):
-//   - Name is immutable (400 when a different name is sent); CF identity,
-//     lifecycle, TMS fields and labels are owned by their dedicated service modules.
-func (h *Handler) UpsertCpiTenant(ctx *gin.Context) {
-	var input db.CpiTenant
-	if err := ctx.ShouldBindJSON(&input); err != nil {
-		Fail(ctx, 400, err.Error())
-		return
-	}
-
-	user := service.UserID(ctx)
-	input.UpdatedBy = user
-
-	if input.ID == 0 {
-		// ── Create path ──────────────────────────────────────────────────────────
-		// Creates a placeholder record with Name only (ignores Labels).
-		// CF identity (CfApiEndpoint, CfOrg, CfSpace) is set later via
-		// PUT /api/v1/cpiTenant/:id/cfIdentity when the operator starts bootstrap.
-		if input.Name == "" {
-			Fail(ctx, 400, "name is required")
-			return
-		}
-
-		placeholder := db.CpiTenant{
-			Name:           input.Name,
-			CreatedBy:      user,
-			UpdatedBy:      user,
-			LifecycleState: lifecycle.TenantDraft,
-		}
-		if err := h.db.Create(&placeholder).Error; err != nil {
-			if db.IsUniqueViolation(err) {
-				FailCode(ctx, 409, "TENANT_NAME_EXISTS", fmt.Sprintf("tenant name %q already exists", input.Name))
-				return
-			}
-			Fail(ctx, 500, err.Error())
-			return
-		}
-		OK(ctx, placeholder)
-		return
-	}
-
-	// ── Update path ──────────────────────────────────────────────────────────────
-
-	var existing db.CpiTenant
-	if err := h.db.First(&existing, input.ID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-		} else {
-			Fail(ctx, 500, err.Error())
-		}
-		return
-	}
-
-	// Tenant names are immutable after creation: topologies reference tenants
-	// by name (RFC 032 D31). An omitted name keeps the current one.
-	if input.Name != "" && input.Name != existing.Name {
-		FailCode(ctx, 400, "TENANT_NAME_IMMUTABLE", "tenant name cannot be changed after creation")
-		return
-	}
-
-	// Whitelist update: all domain fields (CF identity, lifecycle, TMS extension,
-	// prerequisites, destinations, labels) are managed exclusively by their owning
-	// service modules and are never written here.
-	if err := h.db.Model(&existing).Updates(map[string]any{
-		"updated_by": input.UpdatedBy,
-	}).Error; err != nil {
-		Fail(ctx, 500, err.Error())
-		return
-	}
-	// Re-read the full record to return current state.
-	if err := h.db.First(&existing, input.ID).Error; err != nil {
-		Fail(ctx, 500, err.Error())
-		return
-	}
-	OK(ctx, existing)
+var tenantDecodeCodes = resourceDecodeCodes{
+	TooLarge:      "TENANT_BODY_TOO_LARGE",
+	ParseError:    "TENANT_PARSE_ERROR",
+	DocumentCount: "TENANT_DOCUMENT_COUNT_INVALID",
+	Invalid:       "TENANT_INVALID",
 }
 
-// SaveCfIdentity persists the CF identity fields (CfApiEndpoint, CfOrg, CfSpace)
-// for the tenant and validates the operator's cfToken against the CF API.
-//
-// This is the terminal action of Wizard Step 1.  On success the tenant
-// transitions to LifecycleState = CONFIGURED and the caller can proceed to
-// Wizard Steps 2–3 (Inspect + Apply) within the same cfToken session.
-//
-// Requires: { "cfApiEndpoint", "cfOrg", "cfSpace", "cfToken" } in the request body.
-// cfToken is never persisted — it is used only for the in-request CF validation.
-//
-// PUT /api/v1/cpiTenant/:id/cfIdentity
-func (h *Handler) SaveCfIdentity(ctx *gin.Context) {
-	tenantID, ok := parseTenantID(ctx)
-	if !ok {
-		return
-	}
-
-	var body struct {
-		service.CfIdentityInput
-		CfToken string `json:"cfToken" binding:"required"`
-	}
-	if err := ctx.ShouldBindJSON(&body); err != nil {
-		Fail(ctx, 400, err.Error())
-		return
-	}
-
-	if err := h.svc.SaveCfIdentity(ctx.Request.Context(), tenantID, body.CfIdentityInput, body.CfToken); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
-			return
-		}
-		Fail(ctx, 500, err.Error())
-		return
-	}
-
-	OK(ctx, gin.H{"tenantId": tenantID})
+func bindTenantDoc(ctx *gin.Context, dryRun bool) (tenant.Definition, []resource.Issue, bool) {
+	doc, warnings, ok := bindResourceDocument(
+		ctx,
+		tenantDecodeCodes,
+		tenant.Kind,
+		tenant.SchemaVersion,
+		func(d resource.Document[tenant.Definition]) bool {
+			return d.SchemaVersion == 0 && d.Kind == "" && d.Spec.Name == "" &&
+				d.Spec.CfApiEndpoint == "" && d.Spec.CfOrg == "" && d.Spec.CfSpace == "" && len(d.Spec.Labels) == 0
+		},
+		func(d resource.Document[tenant.Definition]) (string, int) { return d.Kind, d.SchemaVersion },
+		dryRun,
+		func(dry bool, violations, warnings []resource.Issue) any {
+			return service.TenantWriteResult{
+				WriteResult: resource.WriteResult[service.CpiTenant]{
+					DryRun:     dry,
+					Changed:    false,
+					Violations: violations,
+					Warnings:   warnings,
+				},
+				Changes:          []service.LabelMembershipChange{},
+				ExecutionChanges: []service.LabelExecutionChange{},
+			}
+		},
+	)
+	return doc.Spec, warnings, ok
 }
 
 func (h *Handler) GetCpiTenants(ctx *gin.Context) {
-	var tenants []db.CpiTenant
-	if err := h.db.Find(&tenants).Error; err != nil {
-		Fail(ctx, 500, err.Error())
+	tenants, err := h.svc.ListCpiTenants(ctx.Request.Context())
+	if err != nil {
+		FailErr(ctx, err)
 		return
 	}
 	OK(ctx, tenants)
 }
 
-// GetCpiTenant returns a single tenant by ID.
 func (h *Handler) GetCpiTenant(ctx *gin.Context) {
-	idStr := ctx.Param("id")
-	id, err := strconv.Atoi(idStr)
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "tenant name is required")
+		return
+	}
+	t, err := h.svc.GetCpiTenant(ctx.Request.Context(), name)
 	if err != nil {
-		Fail(ctx, 400, "invalid id")
+		FailErr(ctx, err)
 		return
 	}
-
-	var tenant db.CpiTenant
-	if err := h.db.First(&tenant, id).Error; err != nil {
-		Fail(ctx, 500, err.Error())
-		return
-	}
-
-	OK(ctx, tenant)
+	OK(ctx, t)
 }
 
-// DeleteCpiTenant soft-deletes a tenant by ID.
-// Rejects deletion if a bootstrap job is currently running.
-// The check and delete are atomic (single transaction with SELECT FOR UPDATE).
-func (h *Handler) DeleteCpiTenant(ctx *gin.Context) {
-	idStr := ctx.Param("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		Fail(ctx, 400, "invalid id")
+func (h *Handler) ExportCpiTenant(ctx *gin.Context) {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "tenant name is required")
 		return
 	}
+	t, err := h.svc.GetCpiTenant(ctx.Request.Context(), name)
+	if err != nil {
+		FailErr(ctx, err)
+		return
+	}
+	writeYAMLDownload(ctx, resource.NewDocument(tenant.SchemaVersion, tenant.Kind, service.TenantDefinitionOf(t)), t.Name)
+}
 
-	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		var tenant db.CpiTenant
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Select("id", "lifecycle_state", "tms_extension_state").
-			First(&tenant, id).Error; err != nil {
-			return err
-		}
-		if tenant.LifecycleState == lifecycle.TenantReadying {
-			return fmt.Errorf("CONFLICT:cannot delete tenant while bootstrap is running")
-		}
-		if tenant.TmsExtensionState == lifecycle.TmsBootstrapping {
-			return fmt.Errorf("CONFLICT:cannot delete tenant while TMS extension bootstrap is running")
-		}
-		return tx.Delete(&db.CpiTenant{}, id).Error
-	}); err != nil {
-		msg := err.Error()
-		if strings.HasPrefix(msg, "CONFLICT:") {
-			Fail(ctx, 409, strings.TrimPrefix(msg, "CONFLICT:"))
-		} else if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "tenant not found")
+func (h *Handler) CreateCpiTenant(ctx *gin.Context) {
+	dryRun := ctx.Query("dryRun") == "true"
+	def, decodeWarnings, ok := bindTenantDoc(ctx, dryRun)
+	if !ok {
+		return
+	}
+	res, err := h.svc.CreateCpiTenant(ctx.Request.Context(), def, service.UserID(ctx), dryRun)
+	res.Warnings = append(decodeWarnings, res.Warnings...)
+	if err != nil {
+		if len(res.Violations) > 0 {
+			FailErr(ctx, errcode.WithDetails(err, res))
 		} else {
-			Fail(ctx, 500, msg)
+			FailErr(ctx, err)
 		}
-		return
-	}
-
-	// Tenant binding removed — invalidate cached CPI/CAS clients so the map
-	// entries do not outlive the tenant (§5.2: binding cleared → invalidate).
-	h.svc.CPI.Invalidate(uint(id))
-	h.svc.CAS.Invalidate(uint(id))
-
-	OK(ctx, id)
-}
-
-func (h *Handler) CpiTenantCounts(ctx *gin.Context) {
-	var res StatusCount
-	if err := h.db.Model(&db.CpiTenant{}).Count(&res.Total).Error; err != nil {
-		Fail(ctx, 500, err.Error())
 		return
 	}
 	OK(ctx, res)
+}
+
+func (h *Handler) UpdateCpiTenant(ctx *gin.Context) {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "tenant name is required")
+		return
+	}
+	opts, ok := parseResourceWriteOpts(ctx)
+	if !ok {
+		return
+	}
+	def, decodeWarnings, ok := bindTenantDoc(ctx, opts.DryRun)
+	if !ok {
+		return
+	}
+	res, err := h.svc.UpdateCpiTenant(ctx.Request.Context(), name, opts, def, service.UserID(ctx))
+	res.Warnings = append(decodeWarnings, res.Warnings...)
+	if err != nil {
+		if len(res.Violations) > 0 || res.Resource != nil {
+			FailErr(ctx, errcode.WithDetails(err, res))
+		} else {
+			FailErr(ctx, err)
+		}
+		return
+	}
+	OK(ctx, res)
+}
+
+func (h *Handler) DeleteCpiTenant(ctx *gin.Context) {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "tenant name is required")
+		return
+	}
+	if err := h.svc.DeleteCpiTenant(ctx.Request.Context(), name, service.UserID(ctx)); err != nil {
+		FailErr(ctx, err)
+		return
+	}
+	NoContent(ctx)
+}
+
+func (h *Handler) CpiTenantCounts(ctx *gin.Context) {
+	total, err := h.svc.CountCpiTenants(ctx.Request.Context())
+	if err != nil {
+		FailErr(ctx, err)
+		return
+	}
+	OK(ctx, StatusCount{Total: total})
 }

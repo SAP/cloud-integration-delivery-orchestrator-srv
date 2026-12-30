@@ -26,13 +26,13 @@ import (
 )
 
 // PreviewTmsExtension runs a read-only inspection of TMS extension prerequisites.
-func (s *Service) PreviewTmsExtension(ctx context.Context, tenantID uint, cfToken string) (*BootstrapPreview, error) {
+func (s *Service) PreviewTmsExtension(ctx context.Context, tenantName, cfToken string) (*BootstrapPreview, error) {
 	var tenant db.CpiTenant
-	if err := s.DB.First(&tenant, tenantID).Error; err != nil {
+	if err := s.DB.WithContext(ctx).Where("name = ?", tenantName).First(&tenant).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("%w (%d): %w", ErrTenantNotFound, tenantID, err)
+			return nil, fmt.Errorf("%w (%q): %w", ErrTenantNotFound, tenantName, err)
 		}
-		return nil, fmt.Errorf("fetch tenant %d: %w", tenantID, err)
+		return nil, fmt.Errorf("fetch tenant %q: %w", tenantName, err)
 	}
 	inspector, err := newInspector(&tenant, cfToken)
 	if err != nil {
@@ -47,16 +47,16 @@ func (s *Service) PreviewTmsExtension(ctx context.Context, tenantID uint, cfToke
 
 // ApplyTmsExtension synchronously inspects the TMS extension prerequisites, then
 // creates a Layer=TMS job and launches the goroutine.
-func (s *Service) ApplyTmsExtension(ctx context.Context, tenantID uint, cfToken string) (uint, error) {
+func (s *Service) ApplyTmsExtension(ctx context.Context, tenantName, cfToken string) (uint, error) {
 	// Phase 1: read full tenant under SELECT FOR UPDATE (R5).
 	// No separate pre-read: Phase 1's First handles 404 and acquires the row lock.
 	// Only claims mutual exclusion — prereq reset is deferred to Phase 3 (§2.1.1).
 	var tenant db.CpiTenant
 	if err := s.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			First(&tenant, tenantID).Error; err != nil {
+			Where("name = ?", tenantName).First(&tenant).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("%w (%d): %w", ErrTenantNotFound, tenantID, err)
+				return fmt.Errorf("%w (%q): %w", ErrTenantNotFound, tenantName, err)
 			}
 			return err
 		}
@@ -66,15 +66,16 @@ func (s *Service) ApplyTmsExtension(ctx context.Context, tenantID uint, cfToken 
 		// whereas draft/configured means onboarding has not completed yet
 		// (409 TENANT_NOT_ONBOARDED).
 		if tenant.LifecycleState == lifecycle.TenantReadying {
-			return fmt.Errorf("%w: BASE bootstrap is running for tenant %d", ErrBootstrapConflict, tenantID)
+			return fmt.Errorf("%w: BASE bootstrap is running for tenant %q", ErrBootstrapConflict, tenantName)
 		}
 		if !tenant.IsOnboarded() {
-			return fmt.Errorf("%w: tenant %d (LifecycleState=%s)", ErrTenantNotOnboarded, tenantID, tenant.LifecycleState)
+			return fmt.Errorf("%w: tenant %q (LifecycleState=%s)", ErrTenantNotOnboarded, tenantName, tenant.LifecycleState)
 		}
-		return s.transitionTmsWithTx(tx, tenantID, TmsEventApplyStarted)
+		return s.transitionTmsWithTx(tx, tenant.ID, TmsEventApplyStarted)
 	}); err != nil {
 		return 0, fmt.Errorf("tms apply: %w", err)
 	}
+	tenantID := tenant.ID
 
 	// Synchronous inspect (TMS extension resources).
 	inspector, err := newInspector(&tenant, cfToken)
@@ -129,7 +130,11 @@ func (s *Service) ApplyTmsExtension(ctx context.Context, tenantID uint, cfToken 
 // All writes are atomic in a single transaction. The state transition runs
 // first (SELECT FOR UPDATE), so bootstrapping is rejected before any
 // field cleanup or job marking occurs.
-func (s *Service) ResetTmsExtension(tenantID uint) error {
+func (s *Service) ResetTmsExtension(ctx context.Context, tenantName string) error {
+	tenantID, err := s.resolveTenantID(ctx, tenantName)
+	if err != nil {
+		return err
+	}
 	if err := s.DB.Transaction(func(tx *gorm.DB) error {
 		// State transition first: validates state + acquires row lock.
 		// bootstrapping is rejected here → rollback, zero side effects.

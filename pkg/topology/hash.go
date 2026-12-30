@@ -21,6 +21,9 @@ func Hash(def Definition) string {
 
 func normalize(def Definition) Definition {
 	out := Definition{Name: def.Name, Description: def.Description, TransportMode: def.TransportMode}
+	if len(def.Labels) > 0 {
+		out.Labels = def.Labels
+	}
 	out.Stages = make([]Stage, len(def.Stages))
 	for i, s := range def.Stages {
 		n := Stage{Name: s.Name, Upstream: s.Upstream, AutoPromote: s.AutoPromote}

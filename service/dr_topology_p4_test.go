@@ -30,7 +30,7 @@ stages:
   - name: prod
     upstream: src
     members: {selector: {env: p4desc}}
-`).TopologyID
+`).ID
 
 		rule := db.DeliveryRule{Name: "p4-desc-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 		testDB.Create(&rule)
@@ -48,7 +48,7 @@ stages:
 		t.Cleanup(func() { testDB.Unscoped().Delete(&db.DeliveryRequest{}, dr.ID) })
 
 		// Bump revision with description-only edit (revision 1 -> 2).
-		if _, err := f.svc.UpdateTopology(ctx, topoID, 1, yamlInput(t, `schemaVersion: 1
+		if _, err := f.update("p4-desc-topo", 1, `schemaVersion: 1
 kind: DeliveryTopology
 name: p4-desc-topo
 description: updated description only
@@ -59,7 +59,7 @@ stages:
   - name: prod
     upstream: src
     members: {selector: {env: p4desc}}
-`), "bob", false); err != nil {
+`, "bob", false); err != nil {
 			t.Fatalf("UpdateTopology: %v", err)
 		}
 
@@ -116,7 +116,7 @@ stages:
   - name: prod
     upstream: src
     members: {selector: {env: p4m}}
-`).TopologyID
+`).ID
 
 		rule := db.DeliveryRule{Name: "p4-m-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 		testDB.Create(&rule)
@@ -201,7 +201,7 @@ stages:
   - name: prod
     upstream: src
     members: {tenants: [p4-term-tgt]}
-`).TopologyID
+`).ID
 
 		rule := db.DeliveryRule{Name: "p4-term-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 		testDB.Create(&rule)
@@ -259,7 +259,7 @@ stages:
   - name: prod
     upstream: src
     members: {tenants: [p4-u-tgt]}
-`).TopologyID
+`).ID
 
 		topoC := f.create(`schemaVersion: 1
 kind: DeliveryTopology
@@ -271,7 +271,7 @@ stages:
   - name: other
     upstream: src
     members: {tenants: [p4-u-tgt]}
-`).TopologyID
+`).ID
 
 		rule := db.DeliveryRule{Name: "p4-rebind-rule", VersionPattern: "*", TopologyID: &topoB, Active: true}
 		testDB.Create(&rule)
@@ -314,7 +314,7 @@ stages:
 
 		// 3. Delete topoB (now unreferenced by rule) -> unavailable = TOPOLOGY_DELETED
 		//    and ruleTopologyNote still preserved.
-		if err := f.svc.DeleteTopology(ctx, topoB, "admin"); err != nil {
+		if err := f.svc.DeleteTopology(ctx, "p4-topo-b", "admin"); err != nil {
 			t.Fatalf("DeleteTopology: %v", err)
 		}
 		report, err = f.svc.GetDrDrift(ctx, dr.ID)

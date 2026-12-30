@@ -42,11 +42,9 @@ type (
 
 // Structural error codes.
 const (
-	ErrSchemaVersion      IssueCode = "SCHEMA_VERSION"
-	ErrKind               IssueCode = "KIND"
-	ErrParse              IssueCode = "PARSE"
 	ErrNameRequired       IssueCode = "NAME_REQUIRED"
 	ErrNameInvalid        IssueCode = "NAME_INVALID"
+	ErrLabelsInvalid      IssueCode = "LABELS_INVALID"
 	ErrTransportMode      IssueCode = "TRANSPORT_MODE"
 	ErrNoStages           IssueCode = "NO_STAGES"
 	ErrStageNameRequired  IssueCode = "STAGE_NAME_REQUIRED"
@@ -68,7 +66,6 @@ const (
 
 // Warning codes.
 const (
-	WarnUnknownField    IssueCode = "UNKNOWN_FIELD"
 	WarnExitOnTerminal  IssueCode = "EXIT_ON_TERMINAL"
 	WarnSelectorNoMatch IssueCode = "SELECTOR_NO_MATCH"
 	WarnW1              IssueCode = "W1" // 03 §6.1

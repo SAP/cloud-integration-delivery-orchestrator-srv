@@ -23,6 +23,11 @@ func Validate(def Definition) []Issue {
 	} else if err := resource.ValidateName(def.Name); err != nil {
 		add(ErrNameInvalid, "name", "", err.Error())
 	}
+	if len(def.Labels) > 0 {
+		if err := resource.ValidateLabels(def.Labels); err != nil {
+			add(ErrLabelsInvalid, "labels", "", err.Error())
+		}
+	}
 	if def.TransportMode != db.TransportModeTMS && def.TransportMode != db.TransportModeDirect {
 		add(ErrTransportMode, "transportMode", "", fmt.Sprintf("transportMode must be %s or %s", db.TransportModeTMS, db.TransportModeDirect))
 	}

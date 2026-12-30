@@ -31,7 +31,7 @@ stages:
   - name: prod
     upstream: src
     members: {selector: {env: p3ref}}
-`).TopologyID
+`).ID
 
 		rule := db.DeliveryRule{Name: "p3-ref-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 		if err := testDB.Create(&rule).Error; err != nil {
@@ -97,7 +97,7 @@ stages:
   - name: prod
     upstream: src
     members: {tenants: [p3-recreate-prod]}
-`).TopologyID
+`).ID
 
 		rule := db.DeliveryRule{Name: "p3-recreate-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 		testDB.Create(&rule)
@@ -130,7 +130,7 @@ stages:
 			nodes:  []db.TransportNode{{ID: 1, Name: "n1"}, {ID: 2, Name: "n2"}},
 			routes: []db.TransportRoute{{SourceNodeID: 1, TargetNodeID: 2}},
 		})
-		if _, err := f2.svc.UpdateTopology(ctx, topoID, 1, yamlInput(t, `schemaVersion: 1
+		if _, err := f2.update("p3-recreate-topo", 1, `schemaVersion: 1
 kind: DeliveryTopology
 name: p3-recreate-topo
 transportMode: TMS
@@ -140,7 +140,7 @@ stages:
   - name: prod
     upstream: src
     members: {tenants: [p3-recreate-prod]}
-`), "alice", false); err != nil {
+`, "alice", false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := f2.svc.RefreshDrTopology(ctx, dr.ID, "bob"); !errors.Is(err, ErrRefreshTopologyRecreateRequired) {
@@ -162,7 +162,7 @@ stages:
   - name: prod
     upstream: src
     members: {selector: {env: p3err}}
-`).TopologyID
+`).ID
 
 		rule := db.DeliveryRule{Name: "p3-err-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 		testDB.Create(&rule)
@@ -196,7 +196,7 @@ stages:
 
 		// 2. Topology deleted → ErrBoundTopologyDeleted (and wraps ErrTopologyNotFound).
 		testDB.Delete(&db.DeliveryRule{}, rule.ID)
-		if err := f.svc.DeleteTopology(ctx, topoID, "admin"); err != nil {
+		if err := f.svc.DeleteTopology(ctx, "p3-err-topo", "admin"); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := f.svc.RefreshDrTopology(ctx, dr.ID, "bob"); !errors.Is(err, ErrBoundTopologyDeleted) || !errors.Is(err, ErrTopologyNotFound) {
@@ -231,7 +231,7 @@ stages:
   - name: prod
     upstream: src
     members: {tenants: [p3-app-tgt]}
-`).TopologyID
+`).ID
 
 	rule := db.DeliveryRule{Name: "p3-app-rule", VersionPattern: "*", TopologyID: &topoID, Active: true, SkipApprove: false}
 	testDB.Create(&rule)

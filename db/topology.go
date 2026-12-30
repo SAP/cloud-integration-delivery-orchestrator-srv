@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 )
 
 // DeliveryTopology is the stable identity of a topology (RFC 032 P1 Decision 4):
@@ -36,10 +38,11 @@ type DeliveryTopologyRevision struct {
 // exchanged as YAML / JSON. Tenants are referenced by name; tenant names are
 // immutable after creation (D31), so a name is a stable reference.
 type TopologyDefinition struct {
-	Name          string          `json:"name" yaml:"name"`
-	Description   string          `json:"description,omitempty" yaml:"description,omitempty"`
-	TransportMode TransportMode   `json:"transportMode" yaml:"transportMode"`
-	Stages        []TopologyStage `json:"stages" yaml:"stages"`
+	Name          string            `json:"name" yaml:"name"`
+	Labels        map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
+	Description   string            `json:"description,omitempty" yaml:"description,omitempty"`
+	TransportMode TransportMode     `json:"transportMode" yaml:"transportMode"`
+	Stages        []TopologyStage   `json:"stages" yaml:"stages"`
 }
 
 // TopologyStage is a node of the topology tree. The stage without Upstream is
@@ -91,18 +94,12 @@ const (
 // Placed in db so DeliveryRequest can embed *ResolvedTopology without creating
 // a db <-> pkg/topology import cycle; pkg/topology re-exports these via aliases.
 
-// IssueCode identifies a structural error, a warning or a DR-creation rejection.
-type IssueCode string
-
-// Issue is a structural error, a warning or a rejection. Path points into the
-// document (e.g. "stages[2].members.tenants[0]" or "line 7").
-type Issue struct {
-	Code    IssueCode `json:"code"`
-	Path    string    `json:"path,omitempty"`
-	Stage   string    `json:"stage,omitempty"`
-	Tenants []string  `json:"tenants,omitempty"`
-	Message string    `json:"message"`
-}
+// IssueCode and Issue alias pkg/resource so all declarative resources and stored
+// ResolvedTopology reports share one canonical diagnostic type with zero import cycles.
+type (
+	IssueCode = resource.IssueCode
+	Issue     = resource.Issue
+)
 
 // Origin identifies the topology revision and timestamp that produced a
 // ResolvedTopology.

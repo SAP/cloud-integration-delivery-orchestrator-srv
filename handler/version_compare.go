@@ -3,7 +3,6 @@ package handler
 import (
 	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
@@ -11,17 +10,29 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// TriggerVersionCompareHandler handles POST /api/v1/deliveryRule/:id/versionCompare/trigger
+func (h *Handler) resolveRuleIDParam(ctx *gin.Context) (uint, bool) {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "rule name is required")
+		return 0, false
+	}
+	id, err := h.svc.ResolveDeliveryRuleIDByName(ctx.Request.Context(), name)
+	if err != nil {
+		FailErr(ctx, err)
+		return 0, false
+	}
+	return id, true
+}
+
+// TriggerVersionCompareHandler handles POST /api/v1/deliveryRule/:name/versionCompare/trigger
 func (h *Handler) TriggerVersionCompareHandler(ctx *gin.Context) {
-	idStr := ctx.Param("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil || id <= 0 {
-		Fail(ctx, http.StatusBadRequest, "invalid id")
+	id, ok := h.resolveRuleIDParam(ctx)
+	if !ok {
 		return
 	}
 
 	triggeredBy := service.UserEmail(ctx)
-	result, err := h.svc.TriggerVersionCompare(uint(id), triggeredBy)
+	result, err := h.svc.TriggerVersionCompare(id, triggeredBy)
 	if err != nil {
 		FailErr(ctx, err)
 		return
@@ -37,12 +48,10 @@ func (h *Handler) TriggerVersionCompareHandler(ctx *gin.Context) {
 	}
 }
 
-// QueryVersionCompareHandler handles GET /api/v1/deliveryRule/:id/versionCompare
+// QueryVersionCompareHandler handles GET /api/v1/deliveryRule/:name/versionCompare
 func (h *Handler) QueryVersionCompareHandler(ctx *gin.Context) {
-	idStr := ctx.Param("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil || id <= 0 {
-		Fail(ctx, http.StatusBadRequest, "invalid id")
+	id, ok := h.resolveRuleIDParam(ctx)
+	if !ok {
 		return
 	}
 
@@ -53,7 +62,7 @@ func (h *Handler) QueryVersionCompareHandler(ctx *gin.Context) {
 		MismatchOnly: ctx.Query("mismatchOnly") == "true",
 	}
 
-	resp, err := h.svc.QueryVersionCompare(uint(id), params)
+	resp, err := h.svc.QueryVersionCompare(id, params)
 	if err != nil {
 		Fail(ctx, http.StatusInternalServerError, err.Error())
 		return
@@ -115,16 +124,14 @@ func (h *Handler) UpdateIncludedPackagesHandler(ctx *gin.Context) {
 	OK(ctx, gin.H{"packages": packages})
 }
 
-// HandlePreviewDRFromMismatch handles GET /api/v1/deliveryRule/:id/versionCompare/previewDR
+// HandlePreviewDRFromMismatch handles GET /api/v1/deliveryRule/:name/versionCompare/previewDR
 func (h *Handler) HandlePreviewDRFromMismatch(ctx *gin.Context) {
-	idStr := ctx.Param("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil || id <= 0 {
-		Fail(ctx, http.StatusBadRequest, "invalid id")
+	id, ok := h.resolveRuleIDParam(ctx)
+	if !ok {
 		return
 	}
 
-	resp, err := h.svc.PreviewDRFromMismatch(uint(id))
+	resp, err := h.svc.PreviewDRFromMismatch(id)
 	if err != nil {
 		FailErr(ctx, err)
 		return
@@ -133,12 +140,10 @@ func (h *Handler) HandlePreviewDRFromMismatch(ctx *gin.Context) {
 	OK(ctx, resp)
 }
 
-// HandleCreateDRFromMismatch handles POST /api/v1/deliveryRule/:id/versionCompare/createDR
+// HandleCreateDRFromMismatch handles POST /api/v1/deliveryRule/:name/versionCompare/createDR
 func (h *Handler) HandleCreateDRFromMismatch(ctx *gin.Context) {
-	idStr := ctx.Param("id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil || id <= 0 {
-		Fail(ctx, http.StatusBadRequest, "invalid id")
+	id, ok := h.resolveRuleIDParam(ctx)
+	if !ok {
 		return
 	}
 
@@ -149,7 +154,7 @@ func (h *Handler) HandleCreateDRFromMismatch(ctx *gin.Context) {
 	}
 
 	user := service.UserID(ctx)
-	resp, err := h.svc.CreateDRFromMismatch(ctx.Request.Context(), uint(id), req, user)
+	resp, err := h.svc.CreateDRFromMismatch(ctx.Request.Context(), id, req, user)
 	if err != nil {
 		FailErr(ctx, err)
 		return

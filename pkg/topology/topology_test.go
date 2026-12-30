@@ -1,11 +1,13 @@
 package topology
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 )
 
 type mem = db.TopologyMembers
@@ -215,21 +217,34 @@ func TestValidateResourceNameDoesNotChangeNestedNames(t *testing.T) {
 	}
 }
 
+func decodeTopologyDoc(data []byte) (resource.DecodedDocument[Document], error) {
+	return resource.DecodeSingleYAML(
+		data,
+		KindTopology,
+		SchemaVersion,
+		func(d Document) bool {
+			return d.SchemaVersion == 0 && d.Kind == "" && d.Name == "" && len(d.Labels) == 0 &&
+				d.Description == "" && d.TransportMode == "" && len(d.Stages) == 0
+		},
+		func(d Document) (string, int) { return d.Kind, d.SchemaVersion },
+	)
+}
+
 func TestCodecRoundTripKeepsHash(t *testing.T) {
-	docs, err := Decode([]byte(sampleYAML))
-	if err != nil || len(docs) != 1 || len(docs[0].Errors) != 0 || len(docs[0].Warnings) != 0 {
-		t.Fatalf("decode: err=%v docs=%+v", err, docs)
+	d, err := decodeTopologyDoc([]byte(sampleYAML))
+	if err != nil || len(d.Errors) != 0 || len(d.Warnings) != 0 {
+		t.Fatalf("decode: err=%v doc=%+v", err, d)
 	}
-	def := docs[0].Doc.TopologyDefinition
-	out, err := EncodeYAML(NewDocument(def))
+	def := d.Doc.TopologyDefinition
+	out, err := resource.EncodeYAML(NewDocument(def))
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs2, err := Decode(out)
-	if err != nil || len(docs2[0].Errors) != 0 || len(docs2[0].Warnings) != 0 {
-		t.Fatalf("re-decode: %v %+v\n%s", err, docs2, out)
+	d2, err := decodeTopologyDoc(out)
+	if err != nil || len(d2.Errors) != 0 || len(d2.Warnings) != 0 {
+		t.Fatalf("re-decode: %v %+v\n%s", err, d2, out)
 	}
-	if Hash(def) != Hash(docs2[0].Doc.TopologyDefinition) {
+	if Hash(def) != Hash(d2.Doc.TopologyDefinition) {
 		t.Fatalf("hash changed after export/import:\n%s", out)
 	}
 }
@@ -239,12 +254,12 @@ func TestDecode(t *testing.T) {
 		y := strings.Replace(sampleYAML, "description: demo", "description: demo\nstatus: {x: 1}", 1)
 		y = strings.Replace(y, "      tenants: [mid-t]", "      tenants: [mid-t]\n      tenant: [typo]", 1)
 		y = strings.Replace(y, "  - name: end", "  - name: end\n    autoPromote: true", 1)
-		docs, err := Decode([]byte(y))
-		if err != nil || len(docs[0].Errors) != 0 {
-			t.Fatalf("err=%v errors=%+v", err, docs[0].Errors)
+		d, err := decodeTopologyDoc([]byte(y))
+		if err != nil || len(d.Errors) != 0 {
+			t.Fatalf("err=%v errors=%+v", err, d.Errors)
 		}
 		var msgs []string
-		for _, w := range docs[0].Warnings {
+		for _, w := range d.Warnings {
 			msgs = append(msgs, w.Message)
 		}
 		got := strings.Join(msgs, " | ")
@@ -253,7 +268,7 @@ func TestDecode(t *testing.T) {
 				t.Fatalf("missing %q in %s", want, got)
 			}
 		}
-		if docs[0].Doc.Stages[2].AutoPromote {
+		if d.Doc.Stages[2].AutoPromote {
 			t.Fatal("autoPromote must not be settable from YAML")
 		}
 	})
@@ -261,17 +276,16 @@ func TestDecode(t *testing.T) {
 		for _, key := range []string{"unknown key", "unknown not found in type key"} {
 			y := strings.Replace(sampleYAML, "description: demo", "description: demo\n"+key+": true", 1)
 			y = strings.Replace(y, "      tenants: [mid-t]", "      tenants: [mid-t]\n      unknown members: [typo]", 1)
-			docs, err := Decode([]byte(y))
-			if err != nil || len(docs) != 1 {
-				t.Fatalf("decode %q: err=%v docs=%+v", key, err, docs)
+			d, err := decodeTopologyDoc([]byte(y))
+			if err != nil {
+				t.Fatalf("decode %q: err=%v doc=%+v", key, err, d)
 			}
-			d := docs[0]
 			if len(d.Errors) != 0 || len(d.Warnings) != 2 {
 				t.Fatalf("unknown fields must only warn: %+v", d)
 			}
 			for i, want := range []string{key, "unknown members"} {
 				w := d.Warnings[i]
-				if w.Code != WarnUnknownField || w.Path == "" || !strings.Contains(w.Message, "field "+want+" (line ") {
+				if w.Code != resource.IssueCodeUnknownField || w.Path == "" || !strings.Contains(w.Message, "field "+want+" (line ") {
 					t.Fatalf("missing warning for %q: %+v", want, w)
 				}
 			}
@@ -283,58 +297,60 @@ func TestDecode(t *testing.T) {
 	t.Run("unknown field with spaces does not hide type errors", func(t *testing.T) {
 		y := strings.Replace(sampleYAML, "description: demo", "description: demo\nunknown key: true", 1)
 		y = strings.Replace(y, "      n: 1", "      n: many", 1)
-		docs, err := Decode([]byte(y))
-		if err != nil || len(docs) != 1 {
-			t.Fatalf("decode: err=%v docs=%+v", err, docs)
+		d, err := decodeTopologyDoc([]byte(y))
+		if err != nil {
+			t.Fatalf("decode: err=%v doc=%+v", err, d)
 		}
-		if len(docs[0].Warnings) != 1 || docs[0].Warnings[0].Code != WarnUnknownField ||
-			len(docs[0].Errors) != 1 || docs[0].Errors[0].Code != ErrParse {
-			t.Fatalf("want both warning and parse error: %+v", docs[0])
+		if len(d.Warnings) != 1 || d.Warnings[0].Code != resource.IssueCodeUnknownField ||
+			len(d.Errors) != 1 || d.Errors[0].Code != resource.IssueCodeParse {
+			t.Fatalf("want both warning and parse error: %+v", d)
 		}
 	})
 	t.Run("JSON input", func(t *testing.T) {
-		docs, err := Decode([]byte(`{"schemaVersion":1,"kind":"DeliveryTopology","name":"x","transportMode":"DIRECT","stages":[{"name":"s","members":{"tenants":["a"]},"foo":1}]}`))
-		if err != nil || len(docs) != 1 || len(docs[0].Errors) != 0 {
-			t.Fatalf("err=%v docs=%+v", err, docs)
+		d, err := decodeTopologyDoc([]byte(`{"schemaVersion":1,"kind":"DeliveryTopology","name":"x","transportMode":"DIRECT","stages":[{"name":"s","members":{"tenants":["a"]},"foo":1}]}`))
+		if err != nil || len(d.Errors) != 0 {
+			t.Fatalf("err=%v doc=%+v", err, d)
 		}
-		if len(docs[0].Warnings) != 1 || docs[0].Doc.Stages[0].Members.Tenants[0] != "a" {
-			t.Fatalf("unexpected %+v", docs[0])
+		if len(d.Warnings) != 1 || d.Doc.Stages[0].Members.Tenants[0] != "a" {
+			t.Fatalf("unexpected %+v", d)
 		}
 	})
-	t.Run("multi-document and kind dispatch", func(t *testing.T) {
-		// Decode supports streams; HTTP handlers separately require exactly one document.
-		y := sampleYAML + "---\nschemaVersion: 1\nkind: Tenant\nname: x\nlabels: {a: b}\n---\n"
-		docs, err := Decode([]byte(y))
-		if err != nil || len(docs) != 2 {
-			t.Fatalf("want 2 docs, got %d (%v)", len(docs), err)
+	t.Run("multi-document stream is rejected (single document only)", func(t *testing.T) {
+		y := sampleYAML + "---\n" + sampleYAML
+		if _, err := decodeTopologyDoc([]byte(y)); !errors.Is(err, resource.ErrDocumentCountInvalid) {
+			t.Fatalf("want ErrDocumentCountInvalid, got %v", err)
 		}
-		if len(docs[0].Errors) != 0 || !hasCode(docs[1].Errors, ErrKind) || len(docs[1].Warnings) != 0 {
-			t.Fatalf("unexpected %+v / %+v", docs[0], docs[1])
+	})
+	t.Run("unsupported kind drops unknown-field warnings", func(t *testing.T) {
+		y := "schemaVersion: 1\nkind: Tenant\nname: x\nlabels: {a: b}\n"
+		d, err := decodeTopologyDoc([]byte(y))
+		if err != nil || !hasCode(d.Errors, resource.IssueCodeKind) || len(d.Warnings) != 0 {
+			t.Fatalf("unexpected %v %+v", err, d)
 		}
 	})
 	t.Run("schemaVersion must be 1", func(t *testing.T) {
-		docs, _ := Decode([]byte(strings.Replace(sampleYAML, "schemaVersion: 1", "schemaVersion: 2", 1)))
-		if !hasCode(docs[0].Errors, ErrSchemaVersion) {
-			t.Fatalf("want SCHEMA_VERSION, got %+v", docs[0].Errors)
+		d, _ := decodeTopologyDoc([]byte(strings.Replace(sampleYAML, "schemaVersion: 1", "schemaVersion: 2", 1)))
+		if !hasCode(d.Errors, resource.IssueCodeSchemaVersion) {
+			t.Fatalf("want UNSUPPORTED_SCHEMA_VERSION, got %+v", d.Errors)
 		}
 	})
 	t.Run("type error is a parse error", func(t *testing.T) {
-		docs, _ := Decode([]byte(strings.Replace(sampleYAML, "      n: 1", "      n: many", 1)))
-		if !hasCode(docs[0].Errors, ErrParse) {
-			t.Fatalf("want PARSE, got %+v", docs[0].Errors)
+		d, _ := decodeTopologyDoc([]byte(strings.Replace(sampleYAML, "      n: 1", "      n: many", 1)))
+		if !hasCode(d.Errors, resource.IssueCodeParse) {
+			t.Fatalf("want PARSE_ERROR, got %+v", d.Errors)
 		}
 	})
 	t.Run("invalid stream", func(t *testing.T) {
-		if _, err := Decode([]byte("a: [")); err == nil {
+		if _, err := decodeTopologyDoc([]byte("a: [")); err == nil {
 			t.Fatal("want error")
 		}
 	})
 }
 
 func TestUnknownTenants(t *testing.T) {
-	docs, _ := Decode([]byte(strings.Replace(sampleYAML, "[mid-t]", "[ghost]", 1)))
+	d, _ := decodeTopologyDoc([]byte(strings.Replace(sampleYAML, "[mid-t]", "[ghost]", 1)))
 	e := chainEnv()
-	errs := UnknownTenants(docs[0].Doc.TopologyDefinition, func(n string) bool {
+	errs := UnknownTenants(d.Doc.TopologyDefinition, func(n string) bool {
 		for _, t := range e.Tenants {
 			if t.Name == n {
 				return true
@@ -831,6 +847,30 @@ func TestPlanInvalidDefinitionHasNoResolve(t *testing.T) {
 	}
 }
 
+func TestTopologyLabels_ValidateAndHash(t *testing.T) {
+	base := chainDef(db.TransportModeDirect)
+	emptyMap := base
+	emptyMap.Labels = map[string]string{}
+	if Hash(base) != Hash(emptyMap) {
+		t.Fatal("nil and empty labels must normalize to the same hash")
+	}
+
+	labeled := base
+	labeled.Labels = map[string]string{"team": "commerce"}
+	if errs := Validate(labeled); len(errs) != 0 {
+		t.Fatalf("valid labels rejected: %+v", errs)
+	}
+	if Hash(labeled) == Hash(base) {
+		t.Fatal("adding labels must change definition hash")
+	}
+
+	bad := base
+	bad.Labels = map[string]string{"bad key": "x"}
+	if errs := Validate(bad); !hasCode(errs, ErrLabelsInvalid) {
+		t.Fatalf("invalid labels must report ErrLabelsInvalid, got %+v", errs)
+	}
+}
+
 // ── Diff ─────────────────────────────────────────────────────────────────────
 
 func TestDiff(t *testing.T) {
@@ -1201,8 +1241,8 @@ func TestHashSensitiveToMembersAndN(t *testing.T) {
 }
 
 func TestUnknownTenantsInExclude(t *testing.T) {
-	docs, _ := Decode([]byte(strings.Replace(sampleYAML, "[prod-b]", "[ghost]", 1)))
-	errs := UnknownTenants(docs[0].Doc.TopologyDefinition, func(n string) bool { return n != "ghost" })
+	d, _ := decodeTopologyDoc([]byte(strings.Replace(sampleYAML, "[prod-b]", "[ghost]", 1)))
+	errs := UnknownTenants(d.Doc.TopologyDefinition, func(n string) bool { return n != "ghost" })
 	if len(errs) != 1 || errs[0].Path != "stages[2].members.exclude[0]" {
 		t.Fatalf("unexpected %+v", errs)
 	}

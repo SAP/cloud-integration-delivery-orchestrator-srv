@@ -46,6 +46,11 @@ func OKMsg(c *gin.Context, data any, message string) {
 	c.JSON(200, gin.H{"data": data, "message": message})
 }
 
+// NoContent sends a 204 No Content response (RFC 032 P7 Decision 2 DELETE contract).
+func NoContent(c *gin.Context) {
+	c.Status(http.StatusNoContent)
+}
+
 // Fail sends an error response with message.
 func Fail(c *gin.Context, status int, message string) {
 	c.AbortWithStatusJSON(status, gin.H{"message": message})
@@ -78,6 +83,8 @@ func FailErr(c *gin.Context, err error) {
 		switch st.Kind {
 		case errcode.KindInvalid:
 			status = http.StatusBadRequest
+		case errcode.KindForbidden:
+			status = http.StatusForbidden
 		case errcode.KindNotFound:
 			status = http.StatusNotFound
 		case errcode.KindConflict:
@@ -184,53 +191,53 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 	tenantRead.Use(requireScope("CpiTenant.Read"))
 	{
 		tenantRead.GET("/cpiTenant", h.GetCpiTenants)
-		tenantRead.GET("/cpiTenant/:id", h.GetCpiTenant)
-		tenantRead.GET("/cpiTenant/counts", h.CpiTenantCounts)
+		tenantRead.GET("/cpiTenant/:name", h.GetCpiTenant)
+		tenantRead.GET("/cpiTenant/:name/export", h.ExportCpiTenant)
+		tenantRead.GET("/counts/cpiTenant", h.CpiTenantCounts)
 
-		// RFC 032 P1: tenant labels and topology membership
-		tenantRead.GET("/cpiTenant/labels", h.GetLabelUsage)
-		tenantRead.GET("/cpiTenant/:id/topologies", h.GetTenantTopologies)
+		// RFC 032 P1/P7: tenant labels directory (top-level to keep /cpiTenant/:name clean)
+		tenantRead.GET("/tenantLabels", h.GetLabelUsage)
+		tenantRead.GET("/cpiTenant/:name/topologies", h.GetTenantTopologies)
 	}
 
 	// --- CpiTenant.Manage ---
 	tenantManage := v1.Group("")
 	tenantManage.Use(requireScope("CpiTenant.Manage"))
 	{
-		tenantManage.POST("/cpiTenant", h.UpsertCpiTenant)
-		tenantManage.PUT("/cpiTenant/:id/cfIdentity", h.SaveCfIdentity)
-		tenantManage.DELETE("/cpiTenant/:id", h.DeleteCpiTenant)
+		// RFC 032 P7: CpiTenant declarative write endpoints (mirroring DeliveryRule &
+		// DeliveryTopology). Name & CF target immutability are enforced on PUT by
+		// admission (TENANT_NAME_IMMUTABLE / CF_IDENTITY_IMMUTABLE); labels are updated
+		// via standard PUT /cpiTenant/:name?baseRevision=&allowMissing=&dryRun=.
+		tenantManage.POST("/cpiTenant", h.CreateCpiTenant)
+		tenantManage.PUT("/cpiTenant/:name", h.UpdateCpiTenant)
+		tenantManage.DELETE("/cpiTenant/:name", h.DeleteCpiTenant)
 
 		// RFC 013 §09: CF org/space discovery (proxies CF API, token never persisted)
 		tenantManage.POST("/cf/token", h.ExchangeCfPasscode)
 		tenantManage.POST("/cf/orgs", h.ListCfOrgs)
 		tenantManage.POST("/cf/spaces", h.ListCfSpaces)
 
-		// RFC 013: bootstrap lifecycle endpoints (BASE layer only)
-		tenantManage.POST("/cpiTenant/:id/bootstrap/preview", h.PreviewBootstrap)
-		tenantManage.POST("/cpiTenant/:id/bootstrap/apply", h.ApplyBootstrap)
-		tenantManage.GET("/cpiTenant/:id/bootstrap/status", h.GetBootstrapStatus)
-		tenantManage.POST("/cpiTenant/:id/bootstrap/retry", h.RetryBootstrap)
-		tenantManage.POST("/cpiTenant/:id/bootstrap/reset", h.ResetBootstrap)
+		// RFC 013 / P7: bootstrap lifecycle endpoints (BASE layer only, addressed by :name)
+		tenantManage.POST("/cpiTenant/:name/bootstrap/preview", h.PreviewBootstrap)
+		tenantManage.POST("/cpiTenant/:name/bootstrap/apply", h.ApplyBootstrap)
+		tenantManage.GET("/cpiTenant/:name/bootstrap/status", h.GetBootstrapStatus)
+		tenantManage.POST("/cpiTenant/:name/bootstrap/retry", h.RetryBootstrap)
+		tenantManage.POST("/cpiTenant/:name/bootstrap/reset", h.ResetBootstrap)
 
-		// RFC 032 P0: TMS extension endpoints (replaces /tms-node/*)
-		tenantManage.GET("/cpiTenant/:id/tms-extension", h.GetTmsExtension)
-		tenantManage.POST("/cpiTenant/:id/tms-extension/node", h.SelectTmsNode)
-		tenantManage.GET("/cpiTenant/:id/tms-extension/routes", h.GetTmsExtensionRoutes)
-		tenantManage.POST("/cpiTenant/:id/tms-extension/preview", h.PreviewTmsExtension)
-		tenantManage.POST("/cpiTenant/:id/tms-extension/apply", h.ApplyTmsExtension)
-		tenantManage.POST("/cpiTenant/:id/tms-extension/reset", h.ResetTmsExtension)
+		// RFC 032 P0/P7: TMS extension endpoints (addressed by :name, camelCase)
+		tenantManage.GET("/cpiTenant/:name/tmsExtension", h.GetTmsExtension)
+		tenantManage.POST("/cpiTenant/:name/tmsExtension/node", h.SelectTmsNode)
+		tenantManage.GET("/cpiTenant/:name/tmsExtension/routes", h.GetTmsExtensionRoutes)
+		tenantManage.POST("/cpiTenant/:name/tmsExtension/preview", h.PreviewTmsExtension)
+		tenantManage.POST("/cpiTenant/:name/tmsExtension/apply", h.ApplyTmsExtension)
+		tenantManage.POST("/cpiTenant/:name/tmsExtension/reset", h.ResetTmsExtension)
 
 		// RFC 013: central TMS context (admin-level, single record per v1 deployment)
 		tenantManage.GET("/centralTmsContext", h.GetCentralTmsContext)
 		tenantManage.PUT("/centralTmsContext", h.UpsertCentralTmsContext)
 
-		// RFC 013 Phase 4: CAS-based TR generation
-		tenantManage.POST("/cpiTenant/:id/generateTR", h.HandleGenTR)
-
-		// RFC 032 P1: editing labels can move a tenant into a stage, so it also
-		// requires DeliveryRule.Manage (D8).
-		tenantManage.POST("/cpiTenant/:id/labels/plan", requireScope("DeliveryRule.Manage"), h.PlanTenantLabels)
-		tenantManage.PUT("/cpiTenant/:id/labels", requireScope("DeliveryRule.Manage"), h.ApplyTenantLabels)
+		// RFC 013 Phase 4 / P7: CAS-based TR generation (addressed by :name)
+		tenantManage.POST("/cpiTenant/:name/generateTR", h.HandleGenTR)
 	}
 
 	// --- DeliveryRule.Read ---
@@ -238,29 +245,31 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 	ruleRead.Use(requireScope("DeliveryRule.Read"))
 	{
 		ruleRead.GET("/deliveryRule", h.GetDeliveryRules)
-		ruleRead.GET("/deliveryRule/:id", h.GetDeliveryRule)
-		ruleRead.GET("/deliveryRule/counts", h.DeliveryRuleCounts)
-		ruleRead.POST("/deliveryRule/ruleCheck", h.RuleCheck)
+		ruleRead.GET("/deliveryRule/:name", h.GetDeliveryRule)
+		ruleRead.GET("/deliveryRule/:name/export", h.ExportDeliveryRule)
+		ruleRead.GET("/counts/deliveryRule", h.DeliveryRuleCounts)
+		ruleRead.POST("/deliveryRequest/ruleCheck", h.CheckDeliveryRequestRules)
 
-		// RFC 032 P1: delivery topologies
+		// RFC 032 P1/P7: delivery topologies addressed by immutable :name
 		ruleRead.GET("/deliveryTopology", h.ListTopologies)
-		ruleRead.GET("/deliveryTopology/:id", h.GetTopology)
-		ruleRead.GET("/deliveryTopology/:id/tmsView", h.GetTopologyTmsView)
-		ruleRead.GET("/deliveryTopology/:id/revisions", h.ListTopologyRevisions)
-		ruleRead.GET("/deliveryTopology/:id/revisions/:rev", h.GetTopologyRevision)
-		ruleRead.GET("/deliveryTopology/:id/export", h.ExportTopology)
+		ruleRead.GET("/deliveryTopology/:name", h.GetTopology)
+		ruleRead.GET("/deliveryTopology/:name/tmsView", h.GetTopologyTmsView)
+		ruleRead.GET("/deliveryTopology/:name/revisions", h.ListTopologyRevisions)
+		ruleRead.GET("/deliveryTopology/:name/revisions/:rev", h.GetTopologyRevision)
+		ruleRead.GET("/deliveryTopology/:name/export", h.ExportTopology)
 	}
 
 	// --- DeliveryRule.Manage ---
 	ruleManage := v1.Group("")
 	ruleManage.Use(requireScope("DeliveryRule.Manage"))
 	{
-		ruleManage.POST("/deliveryRule", h.UpsertDeliveryRule)
-		ruleManage.DELETE("/deliveryRule/:id", h.DeleteDeliveryRule)
+		ruleManage.POST("/deliveryRule", h.CreateDeliveryRule)
+		ruleManage.PUT("/deliveryRule/:name", h.UpdateDeliveryRule)
+		ruleManage.DELETE("/deliveryRule/:name", h.DeleteDeliveryRule)
 
 		ruleManage.POST("/deliveryTopology", h.CreateTopology)
-		ruleManage.PUT("/deliveryTopology/:id", h.UpdateTopology)
-		ruleManage.DELETE("/deliveryTopology/:id", h.DeleteTopology)
+		ruleManage.PUT("/deliveryTopology/:name", h.UpdateTopology)
+		ruleManage.DELETE("/deliveryTopology/:name", h.DeleteTopology)
 	}
 
 	// --- DeliveryRequest.Read ---
@@ -307,20 +316,20 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 	vcRead := v1.Group("")
 	vcRead.Use(requireScope("VersionCompare.Read"))
 	{
-		vcRead.GET("/deliveryRule/:id/versionCompare", h.QueryVersionCompareHandler)
+		vcRead.GET("/deliveryRule/:name/versionCompare", h.QueryVersionCompareHandler)
 		vcRead.GET("/versionCompare/summary", h.VersionCompareSummaryHandler)
 		vcRead.GET("/versionCompare/counts", h.VersionCompareCountsHandler)
 		vcRead.GET("/versionCompare/includedPackages", h.IncludedPackagesHandler)
-		vcRead.GET("/deliveryRule/:id/versionCompare/previewDR", h.HandlePreviewDRFromMismatch)
+		vcRead.GET("/deliveryRule/:name/versionCompare/previewDR", h.HandlePreviewDRFromMismatch)
 	}
 
 	// --- VersionCompare.Trigger ---
 	vcTrigger := v1.Group("")
 	vcTrigger.Use(requireScope("VersionCompare.Trigger"))
 	{
-		vcTrigger.POST("/deliveryRule/:id/versionCompare/trigger", h.TriggerVersionCompareHandler)
+		vcTrigger.POST("/deliveryRule/:name/versionCompare/trigger", h.TriggerVersionCompareHandler)
 		vcTrigger.PUT("/versionCompare/includedPackages", h.UpdateIncludedPackagesHandler)
-		vcTrigger.POST("/deliveryRule/:id/versionCompare/createDR", h.HandleCreateDRFromMismatch)
+		vcTrigger.POST("/deliveryRule/:name/versionCompare/createDR", h.HandleCreateDRFromMismatch)
 	}
 
 	// --- VersionCompare.Adhoc ---

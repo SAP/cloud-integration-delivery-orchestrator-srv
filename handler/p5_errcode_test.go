@@ -83,19 +83,19 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 	}
 
 	r := gin.New()
-	r.POST("/api/v1/cpiTenant/:id/bootstrap/preview", h.PreviewBootstrap)
-	r.POST("/api/v1/cpiTenant/:id/bootstrap/apply", h.ApplyBootstrap)
-	r.GET("/api/v1/cpiTenant/:id/bootstrap/status", h.GetBootstrapStatus)
-	r.POST("/api/v1/cpiTenant/:id/bootstrap/retry", h.RetryBootstrap)
-	r.POST("/api/v1/cpiTenant/:id/bootstrap/reset", h.ResetBootstrap)
-	r.POST("/api/v1/cpiTenant/:id/tms-extension/node", h.SelectTmsNode)
-	r.GET("/api/v1/cpiTenant/:id/tms-extension/routes", h.GetTmsExtensionRoutes)
-	r.POST("/api/v1/cpiTenant/:id/tms-extension/preview", h.PreviewTmsExtension)
-	r.POST("/api/v1/cpiTenant/:id/tms-extension/apply", h.ApplyTmsExtension)
-	r.POST("/api/v1/cpiTenant/:id/tms-extension/reset", h.ResetTmsExtension)
+	r.POST("/api/v1/cpiTenant/:name/bootstrap/preview", h.PreviewBootstrap)
+	r.POST("/api/v1/cpiTenant/:name/bootstrap/apply", h.ApplyBootstrap)
+	r.GET("/api/v1/cpiTenant/:name/bootstrap/status", h.GetBootstrapStatus)
+	r.POST("/api/v1/cpiTenant/:name/bootstrap/retry", h.RetryBootstrap)
+	r.POST("/api/v1/cpiTenant/:name/bootstrap/reset", h.ResetBootstrap)
+	r.POST("/api/v1/cpiTenant/:name/tmsExtension/node", h.SelectTmsNode)
+	r.GET("/api/v1/cpiTenant/:name/tmsExtension/routes", h.GetTmsExtensionRoutes)
+	r.POST("/api/v1/cpiTenant/:name/tmsExtension/preview", h.PreviewTmsExtension)
+	r.POST("/api/v1/cpiTenant/:name/tmsExtension/apply", h.ApplyTmsExtension)
+	r.POST("/api/v1/cpiTenant/:name/tmsExtension/reset", h.ResetTmsExtension)
 	r.GET("/api/v1/deliveryRequest/:id", h.GetDeliveryRequest)
-	r.GET("/api/v1/deliveryRule/:id", h.GetDeliveryRule)
-	r.POST("/api/v1/deliveryRule/check", h.RuleCheck)
+	r.GET("/api/v1/deliveryRule/:name", h.GetDeliveryRule)
+	r.POST("/api/v1/deliveryRequest/ruleCheck", h.CheckDeliveryRequestRules)
 
 	req := func(method, path, body string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
@@ -115,24 +115,23 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-
-	idStr := func(id uint) string { return strconv.FormatUint(uint64(id), 10) }
+	_ = strconv.Itoa
 
 	// 1. 404 NOT FOUND across bootstrap / TMS / legacy R3-L2 endpoints.
 	for _, tc := range []struct {
 		name, method, path, body, wantCode string
 	}{
-		{"PreviewBootstrap 404", "POST", "/api/v1/cpiTenant/99999/bootstrap/preview", `{"cfToken":"tok"}`, "TENANT_NOT_FOUND"},
-		{"ApplyBootstrap 404", "POST", "/api/v1/cpiTenant/99999/bootstrap/apply", `{"cfToken":"tok"}`, "TENANT_NOT_FOUND"},
-		{"GetBootstrapStatus 404", "GET", "/api/v1/cpiTenant/" + idStr(configured.ID) + "/bootstrap/status", "", "BOOTSTRAP_JOB_NOT_FOUND"},
-		{"ResetBootstrap 404", "POST", "/api/v1/cpiTenant/99999/bootstrap/reset", "", "TENANT_NOT_FOUND"},
-		{"PreviewTmsExtension 404", "POST", "/api/v1/cpiTenant/99999/tms-extension/preview", `{"cfToken":"tok"}`, "TENANT_NOT_FOUND"},
-		{"ApplyTmsExtension 404", "POST", "/api/v1/cpiTenant/99999/tms-extension/apply", `{"cfToken":"tok"}`, "TENANT_NOT_FOUND"},
-		{"ResetTmsExtension 404", "POST", "/api/v1/cpiTenant/99999/tms-extension/reset", "", "TENANT_NOT_FOUND"},
-		{"GetTmsExtensionRoutes 404", "GET", "/api/v1/cpiTenant/99999/tms-extension/routes", "", "TENANT_NOT_FOUND"},
+		{"PreviewBootstrap 404", "POST", "/api/v1/cpiTenant/no-such/bootstrap/preview", `{"cfToken":"tok"}`, "TENANT_NOT_FOUND"},
+		{"ApplyBootstrap 404", "POST", "/api/v1/cpiTenant/no-such/bootstrap/apply", `{"cfToken":"tok"}`, "TENANT_NOT_FOUND"},
+		{"GetBootstrapStatus 404", "GET", "/api/v1/cpiTenant/t-cfg/bootstrap/status", "", "BOOTSTRAP_JOB_NOT_FOUND"},
+		{"ResetBootstrap 404", "POST", "/api/v1/cpiTenant/no-such/bootstrap/reset", "", "TENANT_NOT_FOUND"},
+		{"PreviewTmsExtension 404", "POST", "/api/v1/cpiTenant/no-such/tmsExtension/preview", `{"cfToken":"tok"}`, "TENANT_NOT_FOUND"},
+		{"ApplyTmsExtension 404", "POST", "/api/v1/cpiTenant/no-such/tmsExtension/apply", `{"cfToken":"tok"}`, "TENANT_NOT_FOUND"},
+		{"ResetTmsExtension 404", "POST", "/api/v1/cpiTenant/no-such/tmsExtension/reset", "", "TENANT_NOT_FOUND"},
+		{"GetTmsExtensionRoutes 404", "GET", "/api/v1/cpiTenant/no-such/tmsExtension/routes", "", "TENANT_NOT_FOUND"},
 		{"GetDeliveryRequest 404 (R3-L2)", "GET", "/api/v1/deliveryRequest/99999", "", "DR_NOT_FOUND"},
-		{"GetDeliveryRule 404 (R3-L2)", "GET", "/api/v1/deliveryRule/99999", "", "RULE_NOT_FOUND"},
-		{"RuleCheck 404 (R3-L2)", "POST", "/api/v1/deliveryRule/check", `{"deliveryRequestID":99999,"ops":[]}`, "DR_NOT_FOUND"},
+		{"GetDeliveryRule 404 (R3-L2)", "GET", "/api/v1/deliveryRule/no-such-rule", "", "RULE_NOT_FOUND"},
+		{"RuleCheck 404 (R3-L2)", "POST", "/api/v1/deliveryRequest/ruleCheck", `{"deliveryRequestID":99999,"ops":[]}`, "DR_NOT_FOUND"},
 	} {
 		w := req(tc.method, tc.path, tc.body)
 		code, _ := decodeErrBody(t, w)
@@ -145,14 +144,14 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, path, body, wantCode string
 	}{
-		{"ApplyBootstrap on draft -> 409", "POST", "/api/v1/cpiTenant/" + idStr(draft.ID) + "/bootstrap/apply", `{"cfToken":"tok"}`, "TRANSITION_NOT_ALLOWED"},
-		{"ApplyBootstrap while TMS bootstrapping -> 409", "POST", "/api/v1/cpiTenant/" + idStr(tmsBootstrapping.ID) + "/bootstrap/apply", `{"cfToken":"tok"}`, "BOOTSTRAP_CONFLICT"},
-		{"ResetBootstrap on readying -> 409", "POST", "/api/v1/cpiTenant/" + idStr(readying.ID) + "/bootstrap/reset", "", "TRANSITION_NOT_ALLOWED"},
-		{"ApplyTmsExtension on not onboarded -> 409", "POST", "/api/v1/cpiTenant/" + idStr(configured.ID) + "/tms-extension/apply", `{"cfToken":"tok"}`, "TENANT_NOT_ONBOARDED"},
-		{"ApplyTmsExtension while BASE readying -> 409", "POST", "/api/v1/cpiTenant/" + idStr(readying.ID) + "/tms-extension/apply", `{"cfToken":"tok"}`, "BOOTSTRAP_CONFLICT"},
-		{"ResetTmsExtension while bootstrapping -> 409", "POST", "/api/v1/cpiTenant/" + idStr(tmsBootstrapping.ID) + "/tms-extension/reset", "", "TMS_TRANSITION_NOT_ALLOWED"},
-		{"SelectTmsNode on draft -> 409", "POST", "/api/v1/cpiTenant/" + idStr(draft.ID) + "/tms-extension/node", `{"nodeId":10,"nodeName":"NODE-10"}`, "TENANT_IN_DRAFT"},
-		{"SelectTmsNode unknown node -> 409", "POST", "/api/v1/cpiTenant/" + idStr(configured.ID) + "/tms-extension/node", `{"nodeId":99,"nodeName":"MISSING"}`, "TMS_NODE_NOT_FOUND"},
+		{"ApplyBootstrap on draft -> 409", "POST", "/api/v1/cpiTenant/t-draft/bootstrap/apply", `{"cfToken":"tok"}`, "TRANSITION_NOT_ALLOWED"},
+		{"ApplyBootstrap while TMS bootstrapping -> 409", "POST", "/api/v1/cpiTenant/t-tms-ing/bootstrap/apply", `{"cfToken":"tok"}`, "BOOTSTRAP_CONFLICT"},
+		{"ResetBootstrap on readying -> 409", "POST", "/api/v1/cpiTenant/t-readying/bootstrap/reset", "", "TRANSITION_NOT_ALLOWED"},
+		{"ApplyTmsExtension on not onboarded -> 409", "POST", "/api/v1/cpiTenant/t-cfg/tmsExtension/apply", `{"cfToken":"tok"}`, "TENANT_NOT_ONBOARDED"},
+		{"ApplyTmsExtension while BASE readying -> 409", "POST", "/api/v1/cpiTenant/t-readying/tmsExtension/apply", `{"cfToken":"tok"}`, "BOOTSTRAP_CONFLICT"},
+		{"ResetTmsExtension while bootstrapping -> 409", "POST", "/api/v1/cpiTenant/t-tms-ing/tmsExtension/reset", "", "TMS_TRANSITION_NOT_ALLOWED"},
+		{"SelectTmsNode on draft -> 409", "POST", "/api/v1/cpiTenant/t-draft/tmsExtension/node", `{"nodeId":10,"nodeName":"NODE-10"}`, "TENANT_IN_DRAFT"},
+		{"SelectTmsNode unknown node -> 409", "POST", "/api/v1/cpiTenant/t-cfg/tmsExtension/node", `{"nodeId":99,"nodeName":"MISSING"}`, "TMS_NODE_NOT_FOUND"},
 	} {
 		w := req(tc.method, tc.path, tc.body)
 		code, _ := decodeErrBody(t, w)
@@ -162,13 +161,13 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 	}
 
 	// 3. 400 BAD REQUEST for missing node on routes query & invalid inspector token.
-	w := req("GET", "/api/v1/cpiTenant/"+idStr(configured.ID)+"/tms-extension/routes", "")
+	w := req("GET", "/api/v1/cpiTenant/t-cfg/tmsExtension/routes", "")
 	code, _ := decodeErrBody(t, w)
 	if w.Code != http.StatusBadRequest || code != "TMS_NODE_NOT_REGISTERED" {
 		t.Errorf("GetTmsExtensionRoutes unbound: got %d (%s), want 400 (TMS_NODE_NOT_REGISTERED)", w.Code, code)
 	}
 
-	w = req("POST", "/api/v1/cpiTenant/"+idStr(configured.ID)+"/bootstrap/preview", `{"cfToken":"not-a-jwt"}`)
+	w = req("POST", "/api/v1/cpiTenant/t-cfg/bootstrap/preview", `{"cfToken":"not-a-jwt"}`)
 	code, _ = decodeErrBody(t, w)
 	if w.Code != http.StatusBadRequest || code != "BOOTSTRAP_PRECONDITION_FAILED" {
 		t.Errorf("PreviewBootstrap invalid JWT: got %d (%s), want 400 (BOOTSTRAP_PRECONDITION_FAILED)", w.Code, code)
@@ -176,7 +175,7 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 
 	// 4. 502 BAD GATEWAY when Central TMS dependency is unavailable (both SelectTmsNode and GetTmsExtensionRoutes).
 	tmsProv.err = context.DeadlineExceeded
-	w = req("POST", "/api/v1/cpiTenant/"+idStr(configured.ID)+"/tms-extension/node", `{"nodeId":10,"nodeName":"NODE-10"}`)
+	w = req("POST", "/api/v1/cpiTenant/t-cfg/tmsExtension/node", `{"nodeId":10,"nodeName":"NODE-10"}`)
 	code, _ = decodeErrBody(t, w)
 	if w.Code != http.StatusBadGateway || code != "GATEWAY_UNAVAILABLE" {
 		t.Errorf("SelectTmsNode TMS down: got %d (%s), want 502 (GATEWAY_UNAVAILABLE)", w.Code, code)
@@ -194,7 +193,7 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 	if err := database.Create(&bound).Error; err != nil {
 		t.Fatal(err)
 	}
-	w = req("GET", "/api/v1/cpiTenant/"+idStr(bound.ID)+"/tms-extension/routes", "")
+	w = req("GET", "/api/v1/cpiTenant/t-bound/tmsExtension/routes", "")
 	code, _ = decodeErrBody(t, w)
 	if w.Code != http.StatusBadGateway || code != "GATEWAY_UNAVAILABLE" {
 		t.Errorf("GetTmsExtensionRoutes TMS down: got %d (%s), want 502 (GATEWAY_UNAVAILABLE)", w.Code, code)
@@ -204,7 +203,7 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 	// (matching frontend SystemConfigView contract).
 	tmsProv.err = nil
 	tmsProv.gen = 999 // mismatches DB generation=1
-	w = req("POST", "/api/v1/cpiTenant/"+idStr(configured.ID)+"/tms-extension/node", `{"nodeId":10,"nodeName":"NODE-10"}`)
+	w = req("POST", "/api/v1/cpiTenant/t-cfg/tmsExtension/node", `{"nodeId":10,"nodeName":"NODE-10"}`)
 	code, _ = decodeErrBody(t, w)
 	if w.Code != http.StatusConflict || code != "TMS_CONFIG_CHANGED" {
 		t.Errorf("SelectTmsNode config conflict: got %d (%s), want 409 (TMS_CONFIG_CHANGED)", w.Code, code)

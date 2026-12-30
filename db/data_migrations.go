@@ -2,10 +2,12 @@ package db
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/env"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -29,6 +31,7 @@ var registry = []migrationEntry{
 	{"p0_job_layer_backfill", p0JobLayerBackfill},
 	{"p2_drop_legacy_topology_columns", p2DropLegacyTopologyColumns},
 	{"p5_drop_legacy_bootstrap_columns", p5DropLegacyBootstrapColumns},
+	{"p7_resource_normalization", p7ResourceNormalization},
 }
 
 // RunDataMigrations executes any pending data migrations.
@@ -213,4 +216,211 @@ func p5DropLegacyBootstrapColumns(tx *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+// p7ResourceNormalization prepares pre-P7 databases for unified :name
+// addressing and revision tracking (RFC 032 P7 Decisions 1, 2).
+// Idempotent and safe on fresh databases.
+func p7ResourceNormalization(tx *gorm.DB) error {
+	m := tx.Migrator()
+
+	// 1. Ensure cpi_tenants.revision >= 1, merge legacy draft tenants with a CF
+	//    triplet into configured, and normalize legacy names/endpoints.
+	tenantRenames := map[string]string{}
+	if m.HasTable(&CpiTenant{}) {
+		if m.HasColumn(&CpiTenant{}, "revision") {
+			if err := tx.Exec(`UPDATE cpi_tenants SET revision = 1 WHERE revision IS NULL OR revision <= 0`).Error; err != nil {
+				return fmt.Errorf("backfill cpi_tenants.revision: %w", err)
+			}
+		}
+		if err := tx.Model(&CpiTenant{}).
+			Where("lifecycle_state = ? AND cf_api_endpoint <> '' AND cf_org <> '' AND cf_space <> ''", lifecycle.TenantDraft).
+			Update("lifecycle_state", lifecycle.TenantConfigured).Error; err != nil {
+			return fmt.Errorf("merge draft with cf identity: %w", err)
+		}
+
+		var tenants []CpiTenant
+		if err := tx.Order("id ASC").Find(&tenants).Error; err != nil {
+			return fmt.Errorf("list tenants for normalization: %w", err)
+		}
+		used := make(map[string]bool, len(tenants))
+		for _, t := range tenants {
+			if resource.ValidateName(t.Name) == nil {
+				used[t.Name] = true
+			}
+		}
+		for _, t := range tenants {
+			updates := map[string]any{}
+			if resource.ValidateName(t.Name) != nil {
+				cand := normalizeLegacyName(t.Name)
+				if cand == "" {
+					cand = fmt.Sprintf("tenant-%d", t.ID)
+				}
+				if used[cand] {
+					cand = fmt.Sprintf("%s-%d", cand, t.ID)
+				}
+				used[cand] = true
+				tenantRenames[t.Name] = cand
+				updates["name"] = cand
+			}
+			if ep := strings.TrimSpace(t.CfApiEndpoint); ep != "" {
+				if norm, err := resource.ValidateCfEndpoint(ep); err == nil && norm != t.CfApiEndpoint {
+					updates["cf_api_endpoint"] = norm
+				}
+			}
+			if org := strings.ToLower(strings.TrimSpace(t.CfOrg)); org != t.CfOrg {
+				updates["cf_org"] = org
+			}
+			if sp := strings.ToLower(strings.TrimSpace(t.CfSpace)); sp != t.CfSpace {
+				updates["cf_space"] = sp
+			}
+			if len(updates) > 0 {
+				if err := tx.Model(&CpiTenant{}).Where("id = ?", t.ID).Updates(updates).Error; err != nil {
+					return fmt.Errorf("normalize tenant %d: %w", t.ID, err)
+				}
+			}
+		}
+	}
+
+	// 2. Ensure DeliveryRule.revision >= 1 and normalize active rule names.
+	if m.HasTable(&DeliveryRule{}) {
+		if m.HasColumn(&DeliveryRule{}, "revision") {
+			if err := tx.Exec(`UPDATE delivery_rules SET revision = 1 WHERE revision IS NULL OR revision <= 0`).Error; err != nil {
+				return fmt.Errorf("backfill delivery_rules.revision: %w", err)
+			}
+		}
+		var rules []DeliveryRule
+		if err := tx.Order("id ASC").Find(&rules).Error; err != nil {
+			return fmt.Errorf("list rules for normalization: %w", err)
+		}
+		used := make(map[string]bool, len(rules))
+		for _, r := range rules {
+			if resource.ValidateName(r.Name) == nil {
+				used[r.Name] = true
+			}
+		}
+		for _, r := range rules {
+			if resource.ValidateName(r.Name) == nil {
+				continue
+			}
+			cand := normalizeLegacyName(r.Name)
+			if cand == "" {
+				cand = fmt.Sprintf("rule-%d", r.ID)
+			}
+			if used[cand] {
+				cand = fmt.Sprintf("%s-%d", cand, r.ID)
+			}
+			used[cand] = true
+			if err := tx.Model(&DeliveryRule{}).Where("id = ?", r.ID).Update("name", cand).Error; err != nil {
+				return fmt.Errorf("normalize rule %d: %w", r.ID, err)
+			}
+		}
+	}
+
+	// 3. Normalize active topology names and sync any renamed tenant references
+	//    in stored topology revisions.
+	if m.HasTable(&DeliveryTopology{}) && m.HasTable(&DeliveryTopologyRevision{}) {
+		var topos []DeliveryTopology
+		if err := tx.Order("id ASC").Find(&topos).Error; err != nil {
+			return fmt.Errorf("list topologies for normalization: %w", err)
+		}
+		used := make(map[string]bool, len(topos))
+		for _, tp := range topos {
+			if resource.ValidateName(tp.Name) == nil {
+				used[tp.Name] = true
+			}
+		}
+		topoRenames := map[uint]string{}
+		for _, tp := range topos {
+			if resource.ValidateName(tp.Name) == nil {
+				continue
+			}
+			cand := normalizeLegacyName(tp.Name)
+			if cand == "" {
+				cand = fmt.Sprintf("topology-%d", tp.ID)
+			}
+			if used[cand] {
+				cand = fmt.Sprintf("%s-%d", cand, tp.ID)
+			}
+			used[cand] = true
+			topoRenames[tp.ID] = cand
+			if err := tx.Model(&DeliveryTopology{}).Where("id = ?", tp.ID).Update("name", cand).Error; err != nil {
+				return fmt.Errorf("normalize topology %d: %w", tp.ID, err)
+			}
+		}
+		if len(tenantRenames) > 0 || len(topoRenames) > 0 {
+			var revs []DeliveryTopologyRevision
+			if err := tx.Find(&revs).Error; err != nil {
+				return fmt.Errorf("list topology revisions: %w", err)
+			}
+			for _, rev := range revs {
+				changed := false
+				def := rev.Definition
+				if newName, ok := topoRenames[rev.TopologyID]; ok && def.Name != newName {
+					def.Name = newName
+					changed = true
+				}
+				for si := range def.Stages {
+					for ti, tn := range def.Stages[si].Members.Tenants {
+						if nn, ok := tenantRenames[tn]; ok {
+							def.Stages[si].Members.Tenants[ti] = nn
+							changed = true
+						}
+					}
+					for ei, en := range def.Stages[si].Members.Exclude {
+						if nn, ok := tenantRenames[en]; ok {
+							def.Stages[si].Members.Exclude[ei] = nn
+							changed = true
+						}
+					}
+				}
+				if changed {
+					if err := tx.Model(&DeliveryTopologyRevision{}).Where("id = ?", rev.ID).
+						Updates(DeliveryTopologyRevision{Definition: def}).Error; err != nil {
+						return fmt.Errorf("sync topology revision %d: %w", rev.ID, err)
+					}
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+// normalizeLegacyName converts a pre-P7 resource name into a valid lowercase
+// RFC 1123 DNS subdomain (spaces/underscores -> '-', drops unsupported chars).
+func normalizeLegacyName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	b.Grow(len(s))
+	prevHyphen := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			b.WriteByte(c)
+			prevHyphen = false
+		case c == '.':
+			b.WriteByte('.')
+			prevHyphen = false
+		case c == '-' || c == ' ' || c == '_' || c == '/':
+			if !prevHyphen {
+				b.WriteByte('-')
+				prevHyphen = true
+			}
+		}
+	}
+	parts := strings.Split(b.String(), ".")
+	clean := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.Trim(p, "-")
+		if p != "" {
+			clean = append(clean, p)
+		}
+	}
+	out := strings.Join(clean, ".")
+	if len(out) > resource.MaxNameLength {
+		out = strings.TrimRight(out[:resource.MaxNameLength], "-.")
+	}
+	return out
 }

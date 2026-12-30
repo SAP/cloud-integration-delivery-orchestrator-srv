@@ -41,7 +41,7 @@ stages:
   - name: prod
     upstream: src
     members: {selector: {tier: p2prod}}
-`).TopologyID
+`).ID
 
 		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
 		var blocked *TopologyResolutionBlockedError
@@ -64,7 +64,7 @@ stages:
   - name: prod
     upstream: src
     members: {tenants: [p2-tms-prod]}
-`).TopologyID
+`).ID
 
 		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
 		var blocked *TopologyResolutionBlockedError
@@ -86,7 +86,7 @@ stages:
   - name: prod
     upstream: src
     members: {selector: {tier: missing}}
-`).TopologyID
+`).ID
 
 		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
 		var blocked *TopologyResolutionBlockedError
@@ -114,7 +114,7 @@ stages:
   - name: prod
     upstream: test
     members: {tenants: [p2-n-prod]}
-`).TopologyID
+`).ID
 
 		_, _, err := f.svc.ResolveTopologyForRule(ctx, &db.DeliveryRule{TopologyID: &topoID})
 		var blocked *TopologyResolutionBlockedError
@@ -141,7 +141,7 @@ stages:
   - name: stage-b
     upstream: stage-a
     members: {selector: {zone: p2z}}
-`).TopologyID
+`).ID
 		// Simulate R3 concurrent write leaving labels matching both stage-a and stage-b.
 		if err := testDB.Model(&db.CpiTenant{}).Where("id = ?", overlapID).
 			Updates(db.CpiTenant{Labels: map[string]string{"tier": "p2a", "zone": "p2z"}}).Error; err != nil {
@@ -178,7 +178,7 @@ stages:
   - name: prod
     upstream: dev
     members: {selector: {env: vcstage}}
-`).TopologyID
+`).ID
 
 	rule := db.DeliveryRule{Name: "vc-scope-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 	if err := testDB.Create(&rule).Error; err != nil {
@@ -218,7 +218,7 @@ stages:
   - name: prod
     upstream: src
     members: {tenants: [vc-recreate-tgt]}
-`).TopologyID
+`).ID
 
 	rule := db.DeliveryRule{Name: "vc-recreate-rule", VersionPattern: "*", TopologyID: &topoID, Active: true}
 	if err := testDB.Create(&rule).Error; err != nil {
