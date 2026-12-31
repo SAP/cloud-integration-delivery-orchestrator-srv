@@ -27,6 +27,13 @@ type Handler struct {
 	destSvc     *cf.DestinationServiceClient
 	hub         *service.WSHub
 	gitAppState *gh.StateStore
+	xsAppName   string
+}
+
+// SetXSAppName configures the bound XSUAA xsappname so scope endpoints only
+// expose scopes belonging to this application.
+func (h *Handler) SetXSAppName(xsAppName string) {
+	h.xsAppName = xsAppName
 }
 
 type StatusCount struct {

@@ -21,6 +21,7 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/auth"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
@@ -96,8 +97,8 @@ func (p *e2eCpiProvider) Invalidate(_ uint) {}
 
 type e2eNoopNotifier struct{}
 
-func (e2eNoopNotifier) OnApprovalRequested(_ uint, _, _ string) error    { return nil }
-func (e2eNoopNotifier) OnStatusChanged(_ uint, _, _ string) error        { return nil }
+func (e2eNoopNotifier) OnApprovalRequested(_ uint, _, _ string) error         { return nil }
+func (e2eNoopNotifier) OnStatusChanged(_ uint, _, _ string) error             { return nil }
 func (e2eNoopNotifier) OnDeliveryComment(_ string, _ uint, _, _ string) error { return nil }
 
 const e2eFullScopes = "DeliveryRule.Read,DeliveryRule.Manage,CpiTenant.Read,CpiTenant.Manage,DeliveryRequest.Read,DeliveryRequest.Write,DeliveryRequest.Operate"
@@ -177,7 +178,7 @@ func newP2E2ERouter(t *testing.T) (*gin.Engine, *gorm.DB, *e2eTmsClient) {
 		if user == "" {
 			user = "alice"
 		}
-		claim := db.UaaClaims{
+		claim := auth.UaaClaims{
 			UserID: user,
 			Scope:  strings.Split(c.GetHeader("X-Test-Scopes"), ","),
 		}

@@ -19,6 +19,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/auth"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 )
@@ -37,7 +38,7 @@ func newTopologyRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 
 	r := gin.New()
 	r.Use(func(c *gin.Context) {
-		claim := db.UaaClaims{
+		claim := auth.UaaClaims{
 			UserID: "test-user",
 			Scope:  strings.Split(c.GetHeader("X-Test-Scopes"), ","),
 		}

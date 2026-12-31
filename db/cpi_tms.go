@@ -5,7 +5,6 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 
-	"github.com/golang-jwt/jwt/v5"
 	"gorm.io/gorm"
 )
 
@@ -153,15 +152,6 @@ type CpiTenant struct {
 	LastCredentialRotationAt *time.Time
 	LastBootstrapAt          *time.Time
 	LastValidationAt         *time.Time
-}
-
-type UaaClaims struct {
-	UserName string   `json:"user_name"`
-	Scope    []string `json:"scope"`
-	jwt.RegisteredClaims
-	Origin string `json:"origin"` //example.accounts400.ondemand.com
-	UserID string `json:"user_id"`
-	ZoneID string `json:"zid"`
 }
 
 // CfApiURL returns the CF API root URL for this tenant.

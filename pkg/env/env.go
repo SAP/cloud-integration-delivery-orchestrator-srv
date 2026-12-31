@@ -91,12 +91,6 @@ func xsuaaByPlan(plan string) Credentials {
 	panic("unreachable") // satisfy compiler
 }
 
-// OAuthUaaCredential returns credentials from the xsuaa binding with plan="application".
-// Used for OAuth2 login flows.
-func OAuthUaaCredential() Credentials {
-	return xsuaaByPlan("application")
-}
-
 // ApiUaaCredential returns credentials from the xsuaa binding with plan="apiaccess".
 // Used for SCIM API calls.
 func ApiUaaCredential() Credentials {

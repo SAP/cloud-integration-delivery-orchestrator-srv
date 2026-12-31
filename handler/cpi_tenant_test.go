@@ -12,6 +12,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/auth"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 )
@@ -42,7 +43,7 @@ func postJSON(t *testing.T, handlerFunc gin.HandlerFunc, body any) *httptest.Res
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Set("uaa_claim", db.UaaClaims{UserID: "test-user"})
+	c.Set("uaa_claim", auth.UaaClaims{UserID: "test-user"})
 	data, err := json.Marshal(body)
 	if err != nil {
 		t.Fatalf("marshal body: %v", err)

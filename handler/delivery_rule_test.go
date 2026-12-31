@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/auth"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/resource"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tms"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
@@ -255,7 +256,7 @@ func TestDeliveryRule_SaveDoesNotCallTMS(t *testing.T) {
 func newRouterWithHandler(h *Handler) *gin.Engine {
 	r := gin.New()
 	r.Use(func(c *gin.Context) {
-		claim := db.UaaClaims{UserID: "test-user"}
+		claim := auth.UaaClaims{UserID: "test-user"}
 		claim.Subject = "test-user"
 		c.Set("uaa_claim", claim)
 	})

@@ -49,3 +49,14 @@ func TestSessionStore_Expired(t *testing.T) {
 	_, ok := store.Get(cookie)
 	assert.False(t, ok)
 }
+
+func TestSessionStore_TokenExpiryEvictsSession(t *testing.T) {
+	store := NewSessionStore("test_sid", 1*time.Hour)
+	cookie := store.Create(&SessionData{
+		AccessToken: "x",
+		TokenExpiry: time.Now().Add(-1 * time.Second),
+	})
+
+	_, ok := store.Get(cookie)
+	assert.False(t, ok, "session with expired XSUAA access token should be rejected")
+}

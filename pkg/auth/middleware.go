@@ -1,59 +1,49 @@
 package auth
 
 import (
-	"context"
-	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
-	"time"
-
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/lestrrat-go/jwx/jwk"
 	"go.uber.org/zap"
 )
 
 // Middleware authenticates API requests via two mechanisms in priority order:
 //
-//  1. Authorization: Bearer <token> — validated using the JKU/KID embedded in the
-//     JWT header, fetching the public key from the issuer's JWKS endpoint.
-//  2. Session cookie — the access token stored in the session is decoded (without
-//     re-verifying the signature, since it was obtained from the issuer during login)
-//     and used to populate the same context keys.
+//  1. Authorization: Bearer <token> — verified by TokenValidator against the
+//     bound XSUAA credentials (pinned JWKS URL, RS256, exp/nbf, jku, iss, zid, aud).
+//  2. Session cookie — the access token stored in the session is decoded (it was
+//     obtained directly from the bound XSUAA token endpoint during login) and
+//     checked for expiry before populating the same context keys.
 //
 // If neither mechanism provides a valid identity the request is aborted with 401.
-func Middleware(sessions *SessionStore, logger *zap.SugaredLogger) gin.HandlerFunc {
+func Middleware(sessions *SessionStore, validator *TokenValidator, logger *zap.SugaredLogger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 1. Try Bearer token first.
+		// Auth scheme is case-insensitive per RFC 9110 §11.1 / RFC 6750.
 		authHeader := c.GetHeader("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
-			token, err := jwt.ParseWithClaims(tokenStr, &db.UaaClaims{}, func(t *jwt.Token) (any, error) {
-				jku, _ := t.Header["jku"].(string)
-				kid, _ := t.Header["kid"].(string)
-				if jku == "" || kid == "" {
-					return nil, fmt.Errorf("missing jku or kid in token header")
-				}
-				return keyFromJKU(jku, kid)
-			})
-			if err != nil || !token.Valid {
-				msg := "invalid token"
-				if err != nil {
-					msg = "invalid token: " + err.Error()
-				}
-				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"message": msg})
+		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			if validator == nil {
+				logger.Warnw("bearer token rejected: token validator is not configured")
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"message": "invalid token"})
 				return
 			}
-			claims := token.Claims.(*db.UaaClaims)
-
-			if claims.ExpiresAt != nil && claims.ExpiresAt.Before(time.Now()) {
-				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"message": "token has expired"})
+			tokenStr := strings.TrimSpace(authHeader[7:])
+			claims, err := validator.validateToken(c.Request.Context(), tokenStr)
+			if err != nil {
+				logger.Warnw("bearer token validation failed", "error", err)
+				if errors.Is(err, jwt.ErrTokenExpired) {
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"message": "token has expired"})
+					return
+				}
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"message": "invalid token"})
 				return
 			}
 
@@ -62,7 +52,7 @@ func Middleware(sessions *SessionStore, logger *zap.SugaredLogger) gin.HandlerFu
 			return
 		}
 
-		// 2. Try session cookie.
+		// 2. Try session cookie (SessionStore.Get enforces both maxAge and TokenExpiry).
 		cookieVal, err := c.Cookie(sessions.CookieName())
 		if err == nil && cookieVal != "" {
 			if data, ok := sessions.Get(cookieVal); ok {
@@ -80,6 +70,45 @@ func Middleware(sessions *SessionStore, logger *zap.SugaredLogger) gin.HandlerFu
 
 		// 3. No valid auth.
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"message": "authentication required"})
+	}
+}
+
+// RequireScope returns a Gin middleware factory that checks whether the
+// authenticated user holds the exact "<xsAppName>.<requiredScope>" scope.
+// Matching the bound xsAppName prefix prevents cross-application scope confusion.
+func RequireScope(xsAppName string) func(string) gin.HandlerFunc {
+	prefix := strings.TrimSpace(xsAppName)
+	return func(requiredScope string) gin.HandlerFunc {
+		expected := prefix + "." + requiredScope
+		return func(c *gin.Context) {
+			claims, exists := c.Get("uaa_claim")
+			if !exists {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"message": "No authentication claims found in request",
+				})
+				return
+			}
+			uaaClaims, ok := claims.(UaaClaims)
+			if !ok {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"message": "No authentication claims found in request",
+				})
+				return
+			}
+			if prefix == "" {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"message": "Application scope prefix is not configured",
+				})
+				return
+			}
+			if slices.Contains(uaaClaims.Scope, expected) {
+				c.Next()
+				return
+			}
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"message": fmt.Sprintf("User '%s' does not have the required scope '%s'. Contact your administrator to assign the appropriate Role Collection.", uaaClaims.UserName, requiredScope),
+			})
+		}
 	}
 }
 
@@ -117,7 +146,7 @@ func SessionMiddleware(sessions *SessionStore, oauthLoginPath string, logger *za
 
 // setClaims writes the standard UAA context keys used by downstream handlers.
 // Access token is stored so that handlers (e.g. /user-api) can forward it.
-func setClaims(c *gin.Context, claims *db.UaaClaims, rawToken string) {
+func setClaims(c *gin.Context, claims *UaaClaims, rawToken string) {
 	c.Set("user_name", claims.UserName)
 	c.Set("scope", claims.Scope)
 	c.Set("origin", claims.Origin)
@@ -128,7 +157,7 @@ func setClaims(c *gin.Context, claims *db.UaaClaims, rawToken string) {
 // parseClaimsFromToken decodes the payload of a JWT without verifying its
 // signature.  This is intentional: tokens stored in the session were retrieved
 // directly from the issuer's token endpoint, so we already trust them.
-func parseClaimsFromToken(tokenStr string) (*db.UaaClaims, error) {
+func parseClaimsFromToken(tokenStr string) (*UaaClaims, error) {
 	parts := strings.Split(tokenStr, ".")
 	if len(parts) != 3 {
 		return nil, fmt.Errorf("invalid token format")
@@ -137,26 +166,9 @@ func parseClaimsFromToken(tokenStr string) (*db.UaaClaims, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode token payload: %w", err)
 	}
-	var claims db.UaaClaims
+	var claims UaaClaims
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal claims: %w", err)
 	}
 	return &claims, nil
-}
-
-// keyFromJKU fetches the JWKS from jku and returns the RSA public key for kid.
-func keyFromJKU(jku string, kid string) (*rsa.PublicKey, error) {
-	set, err := jwk.Fetch(context.Background(), jku)
-	if err != nil {
-		return nil, err
-	}
-	key, ok := set.LookupKeyID(kid)
-	if !ok {
-		return nil, fmt.Errorf("kid %s not found in JWKS", kid)
-	}
-	var rsaPubKey rsa.PublicKey
-	if err := key.Raw(&rsaPubKey); err != nil {
-		return nil, err
-	}
-	return &rsaPubKey, nil
 }

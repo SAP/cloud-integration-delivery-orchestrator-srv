@@ -59,7 +59,7 @@ func TestStateStore_UnknownState(t *testing.T) {
 func TestLoginHandler_Redirects(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	cfg := &OAuthConfig{
+	cfg := &XsuaaConfig{
 		ClientID:     "test-client",
 		ClientSecret: "test-secret",
 		AuthURL:      "https://auth.example.com",
@@ -97,10 +97,10 @@ func TestLoginHandler_Redirects(t *testing.T) {
 func TestLoginHandler_DefaultRedirect(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	cfg := &OAuthConfig{
-		ClientID:    "test-client",
+	cfg := &XsuaaConfig{
+		ClientID:     "test-client",
 		ClientSecret: "test-secret",
-		AuthURL:     "https://auth.example.com",
+		AuthURL:      "https://auth.example.com",
 	}
 	sessions := NewSessionStore("sid", 1*time.Hour)
 	logger := zap.NewNop().Sugar()
@@ -127,6 +127,42 @@ func TestLoginHandler_DefaultRedirect(t *testing.T) {
 	assert.Equal(t, "/", redirectURI)
 }
 
+func TestLoginHandler_SanitizesOpenRedirect(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cfg := &XsuaaConfig{
+		ClientID:     "test-client",
+		ClientSecret: "test-secret",
+		AuthURL:      "https://auth.example.com",
+	}
+	sessions := NewSessionStore("sid", 1*time.Hour)
+	logger := zap.NewNop().Sugar()
+	handler := NewOAuthHandler(cfg, sessions, logger)
+
+	router := gin.New()
+	router.GET("/auth/login", handler.LoginHandler)
+
+	badRedirects := []string{
+		"https://attacker.example/phish",
+		"//attacker.example/phish",
+		"/\\attacker.example",
+		"javascript:alert(1)",
+	}
+	for _, bad := range badRedirects {
+		req := httptest.NewRequest(http.MethodGet, "/auth/login?redirect="+url.QueryEscape(bad), nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusFound, w.Code)
+		parsed, err := url.Parse(w.Header().Get("Location"))
+		require.NoError(t, err)
+		state := parsed.Query().Get("state")
+		redirectURI, ok := handler.states.Validate(state)
+		require.True(t, ok)
+		assert.Equal(t, "/", redirectURI, "open redirect %q must be sanitized to /", bad)
+	}
+}
+
 // ── CallbackHandler test ──────────────────────────────────────────────────────
 
 func TestCallbackHandler_ExchangesCode(t *testing.T) {
@@ -145,7 +181,7 @@ func TestCallbackHandler_ExchangesCode(t *testing.T) {
 	defer tokenServer.Close()
 
 	// Point AuthURL at the mock server so the token exchange hits it.
-	cfg := &OAuthConfig{
+	cfg := &XsuaaConfig{
 		ClientID:     "test-client",
 		ClientSecret: "test-secret",
 		AuthURL:      tokenServer.URL,
@@ -189,7 +225,7 @@ func TestCallbackHandler_ExchangesCode(t *testing.T) {
 func TestCallbackHandler_InvalidState(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	cfg := &OAuthConfig{
+	cfg := &XsuaaConfig{
 		ClientID:     "test-client",
 		ClientSecret: "test-secret",
 		AuthURL:      "https://auth.example.com",
