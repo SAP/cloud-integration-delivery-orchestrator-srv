@@ -41,79 +41,37 @@ const (
 //     against the bound xsappname and clientid.
 //   - Enforces exact zid match against the bound dedicated zoneid.
 type TokenValidator struct {
-	authHost        string
-	uaaDomain       string
-	xsAppName       string
-	clientID        string
-	zoneID          string
-	jwksURL         string
-	fallbackKey     *rsa.PublicKey
-	httpClient      *http.Client
-	refreshCtx      context.Context
-	refreshInterval time.Duration
-	fetchTimeout    time.Duration
-	leeway          time.Duration
-	autoRefresh     *jwk.AutoRefresh
-}
-
-// validatorOption customizes TokenValidator behavior for package-internal tests.
-type validatorOption func(*TokenValidator)
-
-// withHTTPClient overrides the HTTP client used to fetch the pinned JWKS endpoint.
-// Redirects remain disabled unless the provided client explicitly defines CheckRedirect.
-func withHTTPClient(client *http.Client) validatorOption {
-	return func(v *TokenValidator) {
-		if client == nil {
-			return
-		}
-		cloned := *client
-		if cloned.CheckRedirect == nil {
-			cloned.CheckRedirect = noRedirect
-		}
-		if cloned.Timeout == 0 {
-			cloned.Timeout = defaultJWKSFetchTimeout
-		}
-		v.httpClient = &cloned
-	}
-}
-
-// withRefreshInterval sets the background jwk.AutoRefresh polling interval.
-func withRefreshInterval(d time.Duration) validatorOption {
-	return func(v *TokenValidator) {
-		if d > 0 {
-			v.refreshInterval = d
-		}
-	}
-}
-
-// withRefreshContext sets the lifecycle context for the jwk.AutoRefresh goroutine.
-func withRefreshContext(ctx context.Context) validatorOption {
-	return func(v *TokenValidator) {
-		if ctx != nil {
-			v.refreshCtx = ctx
-		}
-	}
-}
-
-// withLeeway sets the clock-skew leeway used when validating exp/nbf claims.
-func withLeeway(d time.Duration) validatorOption {
-	return func(v *TokenValidator) {
-		if d >= 0 {
-			v.leeway = d
-		}
-	}
+	authHost     string
+	uaaDomain    string
+	xsAppName    string
+	clientID     string
+	zoneID       string
+	jwksURL      string
+	fallbackKey  *rsa.PublicKey
+	fetchTimeout time.Duration
+	leeway       time.Duration
+	autoRefresh  *jwk.AutoRefresh
 }
 
 func noRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-// NewTokenValidator constructs a TokenValidator pinned to the bound XSUAA credentials.
+// NewTokenValidator constructs a TokenValidator pinned to the bound XSUAA credentials
+// and starts background JWKS auto-refresh against the bound XSUAA /token_keys endpoint.
 func NewTokenValidator(cfg *XsuaaConfig) (*TokenValidator, error) {
-	return newTokenValidator(cfg)
+	v, err := buildTokenValidator(cfg)
+	if err != nil {
+		return nil, err
+	}
+	v.startAutoRefresh(context.Background(), &http.Client{
+		Timeout:       defaultJWKSFetchTimeout,
+		CheckRedirect: noRedirect,
+	}, defaultJWKSRefreshInterval)
+	return v, nil
 }
 
-func newTokenValidator(cfg *XsuaaConfig, opts ...validatorOption) (*TokenValidator, error) {
+func buildTokenValidator(cfg *XsuaaConfig) (*TokenValidator, error) {
 	if cfg == nil {
 		return nil, errors.New("auth: XsuaaConfig is required for token validation")
 	}
@@ -168,39 +126,27 @@ func newTokenValidator(cfg *XsuaaConfig, opts ...validatorOption) (*TokenValidat
 		}
 	}
 
-	v := &TokenValidator{
-		authHost:        authHost,
-		uaaDomain:       uaaDomain,
-		xsAppName:       xsAppName,
-		clientID:        clientID,
-		zoneID:          zoneID,
-		jwksURL:         authURLStr + "/token_keys",
-		fallbackKey:     fallbackKey,
-		refreshCtx:      context.Background(),
-		refreshInterval: defaultJWKSRefreshInterval,
-		fetchTimeout:    defaultJWKSFetchTimeout,
-		leeway:          defaultClockSkewLeeway,
-		httpClient: &http.Client{
-			Timeout:       defaultJWKSFetchTimeout,
-			CheckRedirect: noRedirect,
-		},
-	}
+	return &TokenValidator{
+		authHost:     authHost,
+		uaaDomain:    uaaDomain,
+		xsAppName:    xsAppName,
+		clientID:     clientID,
+		zoneID:       zoneID,
+		jwksURL:      authURLStr + "/token_keys",
+		fallbackKey:  fallbackKey,
+		fetchTimeout: defaultJWKSFetchTimeout,
+		leeway:       defaultClockSkewLeeway,
+	}, nil
+}
 
-	for _, opt := range opts {
-		if opt != nil {
-			opt(v)
-		}
-	}
-
-	ar := jwk.NewAutoRefresh(v.refreshCtx)
+func (v *TokenValidator) startAutoRefresh(ctx context.Context, client *http.Client, interval time.Duration) {
+	ar := jwk.NewAutoRefresh(ctx)
 	ar.Configure(
 		v.jwksURL,
-		jwk.WithHTTPClient(v.httpClient),
-		jwk.WithRefreshInterval(v.refreshInterval),
+		jwk.WithHTTPClient(client),
+		jwk.WithRefreshInterval(interval),
 	)
 	v.autoRefresh = ar
-
-	return v, nil
 }
 
 // validateToken verifies the JWT signature, algorithm, timestamps, jku header (if present),
@@ -282,29 +228,22 @@ func (v *TokenValidator) lookupKey(ctx context.Context, kid string) (*rsa.Public
 		return nil, fmt.Errorf("failed to fetch JWKS from pinned endpoint: %w", err)
 	}
 
-	pubKey, ok, err := extractRSAKey(set, kid)
-	if err != nil {
-		return nil, err
-	}
+	return extractRSAKey(set, kid)
+}
+
+func extractRSAKey(set jwk.Set, kid string) (*rsa.PublicKey, error) {
+	key, ok := set.LookupKeyID(kid)
 	if !ok {
 		return nil, fmt.Errorf("kid %q not found in pinned JWKS", kid)
 	}
-	return pubKey, nil
-}
-
-func extractRSAKey(set jwk.Set, kid string) (*rsa.PublicKey, bool, error) {
-	key, ok := set.LookupKeyID(kid)
-	if !ok {
-		return nil, false, nil
-	}
 	if key.KeyType() != jwa.RSA {
-		return nil, true, fmt.Errorf("jwk for kid %q has non-RSA key type %q", kid, key.KeyType())
+		return nil, fmt.Errorf("jwk for kid %q has non-RSA key type %q", kid, key.KeyType())
 	}
 	var rsaPubKey rsa.PublicKey
 	if err := key.Raw(&rsaPubKey); err != nil {
-		return nil, true, fmt.Errorf("failed to extract RSA public key for kid %q: %w", kid, err)
+		return nil, fmt.Errorf("failed to extract RSA public key for kid %q: %w", kid, err)
 	}
-	return &rsaPubKey, true, nil
+	return &rsaPubKey, nil
 }
 
 // validateJKU ensures any jku header present in the token is a clean HTTPS

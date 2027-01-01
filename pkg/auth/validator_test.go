@@ -47,8 +47,23 @@ type validatorTestFixture struct {
 	hits     atomic.Int32
 }
 
-func newTestFixture(t *testing.T, opts ...validatorOption) *validatorTestFixture {
+type testFixtureConfig struct {
+	refreshInterval time.Duration
+	leeway          time.Duration
+}
+
+func newTestFixture(t *testing.T, configure ...func(*testFixtureConfig)) *validatorTestFixture {
 	t.Helper()
+
+	fc := testFixtureConfig{
+		refreshInterval: defaultJWKSRefreshInterval,
+		leeway:          defaultClockSkewLeeway,
+	}
+	for _, fn := range configure {
+		if fn != nil {
+			fn(&fc)
+		}
+	}
 
 	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -94,7 +109,8 @@ func newTestFixture(t *testing.T, opts ...validatorOption) *validatorTestFixture
 	// without relaxing production https/hostname validation.
 	addr := fx.jwksServer.Listener.Addr().String()
 	fx.httpClient = &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout:       5 * time.Second,
+		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				var d net.Dialer
@@ -115,12 +131,10 @@ func newTestFixture(t *testing.T, opts ...validatorOption) *validatorTestFixture
 		VerificationKey: encodePKIXPublicKeyPEM(t, &privKey.PublicKey),
 	}
 
-	allOpts := append([]validatorOption{
-		withHTTPClient(fx.httpClient),
-		withRefreshContext(t.Context()),
-	}, opts...)
-	v, err := newTokenValidator(fx.cfg, allOpts...)
+	v, err := buildTokenValidator(fx.cfg)
 	require.NoError(t, err)
+	v.leeway = fc.leeway
+	v.startAutoRefresh(t.Context(), fx.httpClient, fc.refreshInterval)
 	fx.validator = v
 	return fx
 }
@@ -350,7 +364,7 @@ func TestTokenValidator_AlgorithmRestrictions(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestTokenValidator_Timestamps(t *testing.T) {
-	fx := newTestFixture(t, withLeeway(5*time.Second))
+	fx := newTestFixture(t, func(fc *testFixtureConfig) { fc.leeway = 5 * time.Second })
 
 	t.Run("rejects missing exp", func(t *testing.T) {
 		tok := fx.mintValidToken(t, func(c *UaaClaims) { c.ExpiresAt = nil })
@@ -490,7 +504,7 @@ func TestTokenValidator_AudienceValidation(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestTokenValidator_JWKSAutoRefreshCachingAndKeyRotation(t *testing.T) {
-	fx := newTestFixture(t, withRefreshInterval(80*time.Millisecond))
+	fx := newTestFixture(t, func(fc *testFixtureConfig) { fc.refreshInterval = 80 * time.Millisecond })
 
 	// First call populates AutoRefresh cache.
 	tok1 := fx.mintValidToken(t, nil)
@@ -567,8 +581,9 @@ func TestTokenValidator_DisablesRedirectsOnJWKSFetch(t *testing.T) {
 	// Remove fallback key so a blocked redirect fails cleanly.
 	noFallbackCfg := *fx.cfg
 	noFallbackCfg.VerificationKey = ""
-	v, err := newTokenValidator(&noFallbackCfg, withHTTPClient(fx.httpClient), withRefreshContext(t.Context()))
+	v, err := buildTokenValidator(&noFallbackCfg)
 	require.NoError(t, err)
+	v.startAutoRefresh(t.Context(), fx.httpClient, defaultJWKSRefreshInterval)
 
 	attackerKey, attackerSrv, attackerHits := newAttackerServer(t, testKeyID)
 	_ = attackerKey
