@@ -18,7 +18,7 @@ type XsuaaConfig struct {
 	UaaDomain       string // trusted XSUAA domain, e.g. authentication.<region>.hana.ondemand.com
 	XSAppName       string // bound XSUAA app ID, e.g. <app-name>!t<tenant-id>
 	ZoneID          string // bound subaccount/zone UUID (zid)
-	TenantMode      string // "dedicated" (default) or "shared"
+	TenantMode      string // only "dedicated" is supported (empty defaults to "dedicated")
 	VerificationKey string // optional PEM RSA public key fallback from VCAP_SERVICES
 }
 
@@ -85,7 +85,10 @@ func LoadXsuaaConfig(appEnv *cfenv.App) (*XsuaaConfig, error) {
 	if cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.AuthURL == "" || cfg.UaaDomain == "" || cfg.XSAppName == "" {
 		return nil, fmt.Errorf("auth: incomplete XSUAA application-plan credentials (require clientid, clientsecret, url, uaadomain, xsappname)")
 	}
-	if cfg.TenantMode != "shared" && cfg.ZoneID == "" {
+	if cfg.TenantMode != "dedicated" {
+		return nil, fmt.Errorf("auth: unsupported XSUAA tenantmode %q (only 'dedicated' is supported)", cfg.TenantMode)
+	}
+	if cfg.ZoneID == "" {
 		return nil, fmt.Errorf("auth: XSUAA application-plan credentials missing zoneid/tenantid for dedicated tenant mode")
 	}
 	return cfg, nil

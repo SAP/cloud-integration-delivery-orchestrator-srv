@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -19,10 +18,10 @@ import (
 )
 
 const (
-	defaultJWKSCacheTTL       = 15 * time.Minute
-	defaultMinRefreshInterval = 30 * time.Second
-	defaultJWKSFetchTimeout   = 10 * time.Second
-	defaultClockSkewLeeway    = 1 * time.Minute
+	// Aligns with @sap/xssec v4 ResponseCache.DEFAULT_REFRESH_PERIOD (15 minutes).
+	defaultJWKSRefreshInterval = 15 * time.Minute
+	defaultJWKSFetchTimeout    = 10 * time.Second
+	defaultClockSkewLeeway     = 1 * time.Minute
 )
 
 // TokenValidator verifies XSUAA RS256 Bearer JWTs against the bound XSUAA
@@ -30,38 +29,31 @@ const (
 //
 // Security properties:
 //   - Never fetches JWKS from the untrusted token "jku" header; signing keys
-//     are always retrieved from the pinned JWKS URL derived from the bound
-//     XSUAA credentials (AuthURL + "/token_keys"), with optional fallback to
-//     the bound VCAP verificationkey PEM on transient fetch failure.
+//     are always retrieved via jwk.AutoRefresh from the pinned JWKS URL derived
+//     from the bound XSUAA credentials (AuthURL + "/token_keys"), with optional
+//     fallback to the bound VCAP verificationkey PEM on fetch failure.
 //   - If a "jku" header is present, rejects any value that is not an HTTPS
 //     "/token_keys" URL under the bound trusted uaadomain.
 //   - Restricts signing algorithm strictly to RS256.
 //   - Requires and validates exp (and nbf if present) with bounded clock skew.
-//   - Validates iss against the bound XSUAA tenant URL / uaadomain.
-//   - Validates aud (and azp/scope fallback per SAP XSUAA rules) against the
-//     bound xsappname and clientid.
-//   - Enforces zid presence, and exact match against the bound zoneid in
-//     dedicated tenant mode.
+//   - Validates iss against the bound dedicated XSUAA tenant URL.
+//   - Validates aud (plus azp/cid and scope fallback per SAP XSUAA rules)
+//     against the bound xsappname and clientid.
+//   - Enforces exact zid match against the bound dedicated zoneid.
 type TokenValidator struct {
-	authHost           string
-	uaaDomain          string
-	xsAppName          string
-	clientID           string
-	zoneID             string
-	tenantMode         string
-	jwksURL            string
-	fallbackKey        *rsa.PublicKey
-	httpClient         *http.Client
-	cacheTTL           time.Duration
-	minRefreshInterval time.Duration
-	fetchTimeout       time.Duration
-	leeway             time.Duration
-
-	mu        sync.RWMutex
-	cachedSet jwk.Set
-	lastFetch time.Time
-
-	fetchMu sync.Mutex
+	authHost        string
+	uaaDomain       string
+	xsAppName       string
+	clientID        string
+	zoneID          string
+	jwksURL         string
+	fallbackKey     *rsa.PublicKey
+	httpClient      *http.Client
+	refreshCtx      context.Context
+	refreshInterval time.Duration
+	fetchTimeout    time.Duration
+	leeway          time.Duration
+	autoRefresh     *jwk.AutoRefresh
 }
 
 // validatorOption customizes TokenValidator behavior for package-internal tests.
@@ -85,20 +77,20 @@ func withHTTPClient(client *http.Client) validatorOption {
 	}
 }
 
-// withCacheTTL sets the in-memory JWKS cache TTL.
-func withCacheTTL(ttl time.Duration) validatorOption {
+// withRefreshInterval sets the background jwk.AutoRefresh polling interval.
+func withRefreshInterval(d time.Duration) validatorOption {
 	return func(v *TokenValidator) {
-		if ttl > 0 {
-			v.cacheTTL = ttl
+		if d > 0 {
+			v.refreshInterval = d
 		}
 	}
 }
 
-// withMinRefreshInterval sets the minimum interval between forced JWKS refreshes on kid miss.
-func withMinRefreshInterval(d time.Duration) validatorOption {
+// withRefreshContext sets the lifecycle context for the jwk.AutoRefresh goroutine.
+func withRefreshContext(ctx context.Context) validatorOption {
 	return func(v *TokenValidator) {
-		if d >= 0 {
-			v.minRefreshInterval = d
+		if ctx != nil {
+			v.refreshCtx = ctx
 		}
 	}
 }
@@ -159,12 +151,12 @@ func newTokenValidator(cfg *XsuaaConfig, opts ...validatorOption) (*TokenValidat
 	if tenantMode == "" {
 		tenantMode = "dedicated"
 	}
-	if tenantMode != "dedicated" && tenantMode != "shared" {
-		return nil, fmt.Errorf("auth: unsupported XSUAA tenantmode %q", cfg.TenantMode)
+	if tenantMode != "dedicated" {
+		return nil, fmt.Errorf("auth: unsupported XSUAA tenantmode %q (only 'dedicated' is supported)", cfg.TenantMode)
 	}
 
 	zoneID := strings.TrimSpace(cfg.ZoneID)
-	if tenantMode == "dedicated" && zoneID == "" {
+	if zoneID == "" {
 		return nil, errors.New("auth: XSUAA zoneid is required in dedicated tenant mode")
 	}
 
@@ -177,18 +169,17 @@ func newTokenValidator(cfg *XsuaaConfig, opts ...validatorOption) (*TokenValidat
 	}
 
 	v := &TokenValidator{
-		authHost:           authHost,
-		uaaDomain:          uaaDomain,
-		xsAppName:          xsAppName,
-		clientID:           clientID,
-		zoneID:             zoneID,
-		tenantMode:         tenantMode,
-		jwksURL:            authURLStr + "/token_keys",
-		fallbackKey:        fallbackKey,
-		cacheTTL:           defaultJWKSCacheTTL,
-		minRefreshInterval: defaultMinRefreshInterval,
-		fetchTimeout:       defaultJWKSFetchTimeout,
-		leeway:             defaultClockSkewLeeway,
+		authHost:        authHost,
+		uaaDomain:       uaaDomain,
+		xsAppName:       xsAppName,
+		clientID:        clientID,
+		zoneID:          zoneID,
+		jwksURL:         authURLStr + "/token_keys",
+		fallbackKey:     fallbackKey,
+		refreshCtx:      context.Background(),
+		refreshInterval: defaultJWKSRefreshInterval,
+		fetchTimeout:    defaultJWKSFetchTimeout,
+		leeway:          defaultClockSkewLeeway,
 		httpClient: &http.Client{
 			Timeout:       defaultJWKSFetchTimeout,
 			CheckRedirect: noRedirect,
@@ -200,6 +191,14 @@ func newTokenValidator(cfg *XsuaaConfig, opts ...validatorOption) (*TokenValidat
 			opt(v)
 		}
 	}
+
+	ar := jwk.NewAutoRefresh(v.refreshCtx)
+	ar.Configure(
+		v.jwksURL,
+		jwk.WithHTTPClient(v.httpClient),
+		jwk.WithRefreshInterval(v.refreshInterval),
+	)
+	v.autoRefresh = ar
 
 	return v, nil
 }
@@ -269,63 +268,28 @@ func (v *TokenValidator) validateToken(ctx context.Context, tokenStr string) (*U
 }
 
 // lookupKey returns the RSA public key for kid from the pinned JWKS endpoint
-// (using an in-memory TTL cache with rate-limited refresh on key rotation),
-// falling back to the bound VCAP verificationkey only on JWKS fetch failure.
+// managed by jwk.AutoRefresh, falling back to the bound VCAP verificationkey
+// only when the JWKS cannot be fetched.
 func (v *TokenValidator) lookupKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	// Fast path: check fresh cache under read lock.
-	v.mu.RLock()
-	if v.cachedSet != nil && time.Since(v.lastFetch) < v.cacheTTL {
-		if pubKey, ok, err := extractRSAKey(v.cachedSet, kid); ok {
-			v.mu.RUnlock()
-			return pubKey, err
+	fetchCtx, cancel := context.WithTimeout(ctx, v.fetchTimeout)
+	defer cancel()
+
+	set, err := v.autoRefresh.Fetch(fetchCtx, v.jwksURL)
+	if err != nil {
+		if v.fallbackKey != nil {
+			return v.fallbackKey, nil
 		}
-	}
-	v.mu.RUnlock()
-
-	// Slow path: serialize refreshes to prevent thundering herd / kid-miss DoS.
-	v.fetchMu.Lock()
-	defer v.fetchMu.Unlock()
-
-	// Re-check cache after acquiring fetchMu.
-	v.mu.RLock()
-	set := v.cachedSet
-	lastFetch := v.lastFetch
-	v.mu.RUnlock()
-
-	cacheFresh := set != nil && time.Since(lastFetch) < v.cacheTTL
-	if cacheFresh {
-		if pubKey, ok, err := extractRSAKey(set, kid); ok {
-			return pubKey, err
-		}
+		return nil, fmt.Errorf("failed to fetch JWKS from pinned endpoint: %w", err)
 	}
 
-	// Refresh from pinned JWKS URL if cache is stale/empty or enough time passed since last fetch.
-	shouldRefresh := !cacheFresh || time.Since(lastFetch) >= v.minRefreshInterval
-	if shouldRefresh {
-		fetchCtx, cancel := context.WithTimeout(ctx, v.fetchTimeout)
-		defer cancel()
-
-		fetched, err := jwk.Fetch(fetchCtx, v.jwksURL, jwk.WithHTTPClient(v.httpClient))
-		if err != nil {
-			if v.fallbackKey != nil {
-				return v.fallbackKey, nil
-			}
-			return nil, fmt.Errorf("failed to fetch JWKS from pinned endpoint: %w", err)
-		}
-
-		v.mu.Lock()
-		v.cachedSet = fetched
-		v.lastFetch = time.Now()
-		v.mu.Unlock()
-		set = fetched
+	pubKey, ok, err := extractRSAKey(set, kid)
+	if err != nil {
+		return nil, err
 	}
-
-	if set != nil {
-		if pubKey, ok, err := extractRSAKey(set, kid); ok {
-			return pubKey, err
-		}
+	if !ok {
+		return nil, fmt.Errorf("kid %q not found in pinned JWKS", kid)
 	}
-	return nil, fmt.Errorf("kid %q not found in pinned JWKS", kid)
+	return pubKey, nil
 }
 
 func extractRSAKey(set jwk.Set, kid string) (*rsa.PublicKey, bool, error) {
@@ -374,9 +338,7 @@ func validateJKU(rawJKU, trustedDomain string) error {
 	return nil
 }
 
-// validateIssuer verifies the JWT iss claim against the bound XSUAA issuer.
-// In dedicated mode, iss host must match the bound tenant's XSUAA host exactly.
-// In shared mode, iss host must be within the bound uaadomain.
+// validateIssuer verifies the JWT iss claim matches the bound dedicated XSUAA host.
 func (v *TokenValidator) validateIssuer(rawIss string) error {
 	if rawIss == "" {
 		return errors.New("missing iss claim")
@@ -399,33 +361,26 @@ func (v *TokenValidator) validateIssuer(rawIss string) error {
 	}
 
 	host := strings.ToLower(u.Hostname())
-	if v.tenantMode == "dedicated" {
-		if host != v.authHost {
-			return fmt.Errorf("invalid iss claim: host %q does not match bound XSUAA host", host)
-		}
-		return nil
-	}
-	if !isTrustedDomain(host, v.uaaDomain) {
-		return fmt.Errorf("invalid iss claim: host %q is not within trusted uaadomain", host)
+	if host != v.authHost {
+		return fmt.Errorf("invalid iss claim: host %q does not match bound XSUAA host", host)
 	}
 	return nil
 }
 
-// validateZoneID enforces presence of zid and, in dedicated mode, exact match
-// against the bound XSUAA tenant zone ID.
+// validateZoneID enforces exact match against the bound dedicated XSUAA zone ID.
 func (v *TokenValidator) validateZoneID(zid string) error {
 	zid = strings.TrimSpace(zid)
 	if zid == "" {
 		return errors.New("missing zid claim")
 	}
-	if v.tenantMode == "dedicated" && zid != v.zoneID {
+	if zid != v.zoneID {
 		return errors.New("invalid zid claim: token tenant does not match bound zone")
 	}
 	return nil
 }
 
 // validateAudience verifies that the token is intended for this application
-// (matching SAP cloud-security JwtAudienceValidator rules for XSUAA).
+// (matching SAP cloud-security Java JwtAudienceValidator and @sap/xssec v4 rules).
 func (v *TokenValidator) validateAudience(claims *UaaClaims) error {
 	audiences := make(map[string]struct{})
 	for _, rawAud := range claims.Audience {
@@ -442,6 +397,9 @@ func (v *TokenValidator) validateAudience(claims *UaaClaims) error {
 	}
 	if azp := strings.TrimSpace(claims.AuthorizedParty); azp != "" {
 		audiences[azp] = struct{}{}
+	}
+	if cid := strings.TrimSpace(claims.ClientID); cid != "" {
+		audiences[cid] = struct{}{}
 	}
 	// Fallback: XSUAA tokens without an explicit aud claim encode app IDs as scope prefixes.
 	if len(claims.Audience) == 0 {

@@ -115,7 +115,10 @@ func newTestFixture(t *testing.T, opts ...validatorOption) *validatorTestFixture
 		VerificationKey: encodePKIXPublicKeyPEM(t, &privKey.PublicKey),
 	}
 
-	allOpts := append([]validatorOption{withHTTPClient(fx.httpClient)}, opts...)
+	allOpts := append([]validatorOption{
+		withHTTPClient(fx.httpClient),
+		withRefreshContext(t.Context()),
+	}, opts...)
 	v, err := newTokenValidator(fx.cfg, allOpts...)
 	require.NoError(t, err)
 	fx.validator = v
@@ -414,21 +417,6 @@ func TestTokenValidator_IssuerAndZoneValidation(t *testing.T) {
 		_, err := fx.validator.validateToken(context.Background(), tok)
 		require.Error(t, err)
 	})
-
-	t.Run("allows other tenant iss and zid in shared mode", func(t *testing.T) {
-		sharedCfg := *fx.cfg
-		sharedCfg.TenantMode = "shared"
-		sharedValidator, err := newTokenValidator(&sharedCfg, withHTTPClient(fx.httpClient))
-		require.NoError(t, err)
-
-		tok := fx.mintValidToken(t, func(c *UaaClaims) {
-			c.Issuer = "https://consumer-a." + testUaaDomain + "/oauth/token"
-			c.ZoneID = "consumer-zone-uuid"
-		})
-		claims, err := sharedValidator.validateToken(context.Background(), tok)
-		require.NoError(t, err)
-		assert.Equal(t, "consumer-zone-uuid", claims.ZoneID)
-	})
 }
 
 func TestTokenValidator_AudienceValidation(t *testing.T) {
@@ -438,6 +426,7 @@ func TestTokenValidator_AudienceValidation(t *testing.T) {
 		tok := fx.mintValidToken(t, func(c *UaaClaims) {
 			c.Audience = jwt.ClaimStrings{testXSAppName + ".CpiTenant"}
 			c.AuthorizedParty = ""
+			c.ClientID = ""
 		})
 		_, err := fx.validator.validateToken(context.Background(), tok)
 		require.NoError(t, err)
@@ -447,6 +436,7 @@ func TestTokenValidator_AudienceValidation(t *testing.T) {
 		tok := fx.mintValidToken(t, func(c *UaaClaims) {
 			c.Audience = jwt.ClaimStrings{testClientID}
 			c.AuthorizedParty = ""
+			c.ClientID = ""
 		})
 		_, err := fx.validator.validateToken(context.Background(), tok)
 		require.NoError(t, err)
@@ -456,6 +446,17 @@ func TestTokenValidator_AudienceValidation(t *testing.T) {
 		tok := fx.mintValidToken(t, func(c *UaaClaims) {
 			c.Audience = jwt.ClaimStrings{"uaa"}
 			c.AuthorizedParty = testClientID
+			c.ClientID = ""
+		})
+		_, err := fx.validator.validateToken(context.Background(), tok)
+		require.NoError(t, err)
+	})
+
+	t.Run("accepts cid matching clientid", func(t *testing.T) {
+		tok := fx.mintValidToken(t, func(c *UaaClaims) {
+			c.Audience = jwt.ClaimStrings{"uaa"}
+			c.AuthorizedParty = ""
+			c.ClientID = testClientID
 		})
 		_, err := fx.validator.validateToken(context.Background(), tok)
 		require.NoError(t, err)
@@ -465,6 +466,7 @@ func TestTokenValidator_AudienceValidation(t *testing.T) {
 		tok := fx.mintValidToken(t, func(c *UaaClaims) {
 			c.Audience = nil
 			c.AuthorizedParty = ""
+			c.ClientID = ""
 			c.Scope = []string{testXSAppName + ".CpiTenant.Read"}
 		})
 		_, err := fx.validator.validateToken(context.Background(), tok)
@@ -475,6 +477,7 @@ func TestTokenValidator_AudienceValidation(t *testing.T) {
 		tok := fx.mintValidToken(t, func(c *UaaClaims) {
 			c.Audience = jwt.ClaimStrings{"other-app!t12345", "uaa"}
 			c.AuthorizedParty = "sb-other-app!t12345"
+			c.ClientID = "sb-other-app!t12345"
 			c.Scope = []string{"other-app!t12345.CpiTenant.Manage"}
 		})
 		_, err := fx.validator.validateToken(context.Background(), tok)
@@ -483,49 +486,57 @@ func TestTokenValidator_AudienceValidation(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// JWKS caching, key rotation, rate limiting, redirects, and fallback key
+// JWKS AutoRefresh caching, key rotation, redirects, and fallback key
 // ---------------------------------------------------------------------------
 
-func TestTokenValidator_JWKSCachingKeyRotationAndRateLimit(t *testing.T) {
-	fx := newTestFixture(t, withCacheTTL(10*time.Minute), withMinRefreshInterval(50*time.Millisecond))
+func TestTokenValidator_JWKSAutoRefreshCachingAndKeyRotation(t *testing.T) {
+	fx := newTestFixture(t, withRefreshInterval(80*time.Millisecond))
 
-	// First call populates cache.
+	// First call populates AutoRefresh cache.
 	tok1 := fx.mintValidToken(t, nil)
 	_, err := fx.validator.validateToken(context.Background(), tok1)
 	require.NoError(t, err)
-	assert.Equal(t, int32(1), fx.hits.Load())
+	hitsAfterFirst := fx.hits.Load()
+	assert.Equal(t, int32(1), hitsAfterFirst)
 
-	// Second call hits cache without another HTTP request.
+	// Immediate second call hits in-memory cache without another HTTP request.
 	_, err = fx.validator.validateToken(context.Background(), tok1)
 	require.NoError(t, err)
-	assert.Equal(t, int32(1), fx.hits.Load())
+	assert.Equal(t, hitsAfterFirst, fx.hits.Load())
 
-	// Unknown kid within minRefreshInterval does NOT trigger refresh (DoS protection).
+	// Unknown kid fails fast without triggering synchronous JWKS refetch (DoS protection).
 	unknownTok := signRS256(t, fx.key, map[string]any{
 		"alg": "RS256",
 		"kid": "nonexistent-kid",
 	}, fx.validClaims())
 	_, err = fx.validator.validateToken(context.Background(), unknownTok)
 	require.Error(t, err)
-	assert.Equal(t, int32(1), fx.hits.Load(), "kid miss within cooldown must not refetch JWKS")
+	assert.Equal(t, hitsAfterFirst, fx.hits.Load(), "unknown kid must not trigger synchronous refetch")
 
-	// Simulate XSUAA key rotation: add key-id-2 and wait past cooldown.
+	// Simulate XSUAA key rotation: publish key-id-2 and wait for background AutoRefresh.
 	rotatedKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 	fx.mu.Lock()
 	fx.keys["key-id-2"] = &rotatedKey.PublicKey
 	fx.mu.Unlock()
 
-	time.Sleep(60 * time.Millisecond)
-
 	tok2 := signRS256(t, rotatedKey, map[string]any{
 		"alg": "RS256",
 		"kid": "key-id-2",
 		"jku": testAuthURL + "/token_keys",
 	}, fx.validClaims())
+	require.Eventually(t, func() bool {
+		_, vErr := fx.validator.validateToken(context.Background(), tok2)
+		return vErr == nil
+	}, 2*time.Second, 25*time.Millisecond, "rotated key must verify after background AutoRefresh")
+	assert.GreaterOrEqual(t, fx.hits.Load(), int32(2))
+
+	// If XSUAA later fails with 500, AutoRefresh keeps serving last good cached JWKS without blocking.
+	fx.mu.Lock()
+	fx.failNext = true
+	fx.mu.Unlock()
 	_, err = fx.validator.validateToken(context.Background(), tok2)
-	require.NoError(t, err, "rotated key must succeed after refresh cooldown")
-	assert.Equal(t, int32(2), fx.hits.Load())
+	require.NoError(t, err, "cached JWKS must continue serving during transient XSUAA outage")
 }
 
 func TestTokenValidator_FallbackToVerificationKeyOnJWKSOutage(t *testing.T) {
@@ -556,7 +567,7 @@ func TestTokenValidator_DisablesRedirectsOnJWKSFetch(t *testing.T) {
 	// Remove fallback key so a blocked redirect fails cleanly.
 	noFallbackCfg := *fx.cfg
 	noFallbackCfg.VerificationKey = ""
-	v, err := newTokenValidator(&noFallbackCfg, withHTTPClient(fx.httpClient))
+	v, err := newTokenValidator(&noFallbackCfg, withHTTPClient(fx.httpClient), withRefreshContext(t.Context()))
 	require.NoError(t, err)
 
 	attackerKey, attackerSrv, attackerHits := newAttackerServer(t, testKeyID)
@@ -598,6 +609,7 @@ func TestNewTokenValidator_FailClosedConfig(t *testing.T) {
 		{"missing xsappname", func(c *XsuaaConfig) { c.XSAppName = "" }},
 		{"missing clientid", func(c *XsuaaConfig) { c.ClientID = "" }},
 		{"missing zoneid in dedicated mode", func(c *XsuaaConfig) { c.ZoneID = "" }},
+		{"shared tenantmode rejected fail-closed", func(c *XsuaaConfig) { c.TenantMode = "shared" }},
 		{"unsupported tenantmode", func(c *XsuaaConfig) { c.TenantMode = "invalid" }},
 		{"malformed verificationkey", func(c *XsuaaConfig) { c.VerificationKey = "not-a-pem" }},
 	}

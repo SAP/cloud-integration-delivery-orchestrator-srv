@@ -131,8 +131,8 @@ func TestLoadXsuaaConfig(t *testing.T) {
 		})
 		require.Error(t, err)
 
-		// Shared mode allows omitted zoneid.
-		cfg, err := LoadXsuaaConfig(&cfenv.App{
+		// Shared mode is rejected fail-closed (single-tenant DB has no multi-tenant isolation).
+		_, err = LoadXsuaaConfig(&cfenv.App{
 			Services: cfenv.Services{
 				"xsuaa": []cfenv.Service{
 					{
@@ -144,13 +144,13 @@ func TestLoadXsuaaConfig(t *testing.T) {
 							"url":          "https://tenant.authentication.example.com",
 							"uaadomain":    "authentication.example.com",
 							"xsappname":    "delivery-orchestrator!t12345",
+							"zoneid":       "zone-uuid-1234",
 							"tenantmode":   "shared",
 						},
 					},
 				},
 			},
 		})
-		require.NoError(t, err)
-		assert.Equal(t, "shared", cfg.TenantMode)
+		require.Error(t, err)
 	})
 }
