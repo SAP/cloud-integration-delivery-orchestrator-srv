@@ -62,3 +62,19 @@ func TestGetCurrentUserScopes_FailsClosedWithoutXSAppName(t *testing.T) {
 
 	assert.Equal(t, http.StatusInternalServerError, w.Code)
 }
+
+func TestGetCurrentUserScopes_InvalidClaimTypeReturns403(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	h := &Handler{}
+	h.SetXSAppName("delivery-orchestrator!t12345")
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/currentUser/scopes", nil)
+	c.Set("uaa_claim", "unexpected-type")
+
+	h.GetCurrentUserScopes(c)
+
+	assert.Equal(t, http.StatusForbidden, w.Code)
+}

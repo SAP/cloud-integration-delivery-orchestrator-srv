@@ -233,6 +233,24 @@ func TestTokenValidator_BlocksAttackerJKUForgeAndSSRF(t *testing.T) {
 	assert.Equal(t, int32(0), fx.hits.Load(), "untrusted JKU should fail before JWKS fetch")
 }
 
+func TestTokenValidator_TrustedDomainDifferentSubdomainJKUStillUsesPinnedJWKS(t *testing.T) {
+	fx := newTestFixture(t)
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	// Syntactically valid JKU on trusted uaadomain (different subdomain) passes validateJKU,
+	// yet key lookup MUST still use the pinned bound JWKS and reject the foreign signature.
+	forged := signRS256(t, otherKey, map[string]any{
+		"alg": "RS256",
+		"kid": testKeyID,
+		"jku": "https://other-tenant." + testUaaDomain + "/token_keys",
+	}, fx.validClaims())
+
+	_, err = fx.validator.validateToken(context.Background(), forged)
+	require.Error(t, err)
+	assert.Equal(t, int32(1), fx.hits.Load(), "must verify against pinned JWKS endpoint")
+}
+
 func TestTokenValidator_JKUBypassVariantsRejected(t *testing.T) {
 	fx := newTestFixture(t)
 

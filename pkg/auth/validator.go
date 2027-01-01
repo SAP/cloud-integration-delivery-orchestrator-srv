@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -82,17 +83,9 @@ func buildTokenValidator(cfg *XsuaaConfig) (*TokenValidator, error) {
 	}
 
 	authURLStr := strings.TrimRight(strings.TrimSpace(cfg.AuthURL), "/")
-	if authURLStr == "" || hasSuspiciousChars(authURLStr) {
-		return nil, errors.New("auth: invalid or missing XSUAA url")
-	}
-	parsedAuth, err := url.Parse(authURLStr)
-	if err != nil || parsedAuth.Scheme != "https" || parsedAuth.Host == "" ||
-		parsedAuth.User != nil || parsedAuth.RawQuery != "" || parsedAuth.Fragment != "" ||
-		(parsedAuth.Path != "" && parsedAuth.Path != "/") {
+	parsedAuth, err := parseCleanHTTPSURL(authURLStr)
+	if err != nil || (parsedAuth.Path != "" && parsedAuth.Path != "/") {
 		return nil, fmt.Errorf("auth: XSUAA url must be a clean https origin URL, got %q", cfg.AuthURL)
-	}
-	if port := parsedAuth.Port(); port != "" && port != "443" {
-		return nil, fmt.Errorf("auth: XSUAA url uses unsupported port %q", port)
 	}
 	authHost := strings.ToLower(parsedAuth.Hostname())
 	if !isTrustedDomain(authHost, uaaDomain) {
@@ -246,27 +239,34 @@ func extractRSAKey(set jwk.Set, kid string) (*rsa.PublicKey, error) {
 	return &rsaPubKey, nil
 }
 
+// parseCleanHTTPSURL validates common HTTPS URL hygiene (no control/encoded chars,
+// https scheme, non-empty host, no userinfo/query/fragment, no non-standard port).
+func parseCleanHTTPSURL(raw string) (*url.URL, error) {
+	if raw == "" {
+		return nil, errors.New("empty URL")
+	}
+	if hasSuspiciousChars(raw) {
+		return nil, errors.New("contains invalid characters")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return nil, errors.New("must be a valid https URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("userinfo, query, and fragment not allowed")
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, errors.New("non-standard port not allowed")
+	}
+	return u, nil
+}
+
 // validateJKU ensures any jku header present in the token is a clean HTTPS
 // /token_keys URL hosted on the trusted XSUAA uaadomain (or a single subdomain label).
 func validateJKU(rawJKU, trustedDomain string) error {
-	if hasSuspiciousChars(rawJKU) {
-		return errors.New("untrusted jku: contains invalid characters")
-	}
-	u, err := url.Parse(rawJKU)
+	u, err := parseCleanHTTPSURL(rawJKU)
 	if err != nil {
-		return errors.New("untrusted jku: malformed URL")
-	}
-	if u.Scheme != "https" {
-		return errors.New("untrusted jku: scheme must be https")
-	}
-	if u.User != nil {
-		return errors.New("untrusted jku: userinfo not allowed")
-	}
-	if u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("untrusted jku: query and fragment not allowed")
-	}
-	if port := u.Port(); port != "" && port != "443" {
-		return errors.New("untrusted jku: non-standard port not allowed")
+		return fmt.Errorf("untrusted jku: %w", err)
 	}
 	if u.Path != "/token_keys" {
 		return errors.New("untrusted jku: path must be /token_keys")
@@ -282,18 +282,9 @@ func (v *TokenValidator) validateIssuer(rawIss string) error {
 	if rawIss == "" {
 		return errors.New("missing iss claim")
 	}
-	if hasSuspiciousChars(rawIss) {
-		return errors.New("invalid iss claim: contains forbidden characters")
-	}
-	u, err := url.Parse(rawIss)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return errors.New("invalid iss claim: must be an https URL")
-	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("invalid iss claim: userinfo, query, and fragment not allowed")
-	}
-	if port := u.Port(); port != "" && port != "443" {
-		return errors.New("invalid iss claim: non-standard port not allowed")
+	u, err := parseCleanHTTPSURL(rawIss)
+	if err != nil {
+		return fmt.Errorf("invalid iss claim: %w", err)
 	}
 	if u.Path != "/oauth/token" && u.Path != "" && u.Path != "/" {
 		return errors.New("invalid iss claim: unexpected path")
@@ -321,53 +312,24 @@ func (v *TokenValidator) validateZoneID(zid string) error {
 // validateAudience verifies that the token is intended for this application
 // (matching SAP cloud-security Java JwtAudienceValidator and @sap/xssec v4 rules).
 func (v *TokenValidator) validateAudience(claims *UaaClaims) error {
-	audiences := make(map[string]struct{})
-	for _, rawAud := range claims.Audience {
-		aud := strings.TrimSpace(rawAud)
-		if aud == "" {
-			continue
-		}
-		audiences[aud] = struct{}{}
-		if prefix, _, ok := strings.Cut(aud, "."); ok {
-			if p := strings.TrimSpace(prefix); p != "" {
-				audiences[p] = struct{}{}
-			}
-		}
-	}
-	if azp := strings.TrimSpace(claims.AuthorizedParty); azp != "" {
-		audiences[azp] = struct{}{}
-	}
-	if cid := strings.TrimSpace(claims.ClientID); cid != "" {
-		audiences[cid] = struct{}{}
+	if slices.ContainsFunc(claims.Audience, v.matchesAppAudience) ||
+		v.matchesAppAudience(claims.AuthorizedParty) ||
+		v.matchesAppAudience(claims.ClientID) {
+		return nil
 	}
 	// Fallback: XSUAA tokens without an explicit aud claim encode app IDs as scope prefixes.
-	if len(claims.Audience) == 0 {
-		for _, s := range claims.Scope {
-			if prefix, _, ok := strings.Cut(s, "."); ok {
-				if p := strings.TrimSpace(prefix); p != "" {
-					audiences[p] = struct{}{}
-				}
-			}
-		}
+	if len(claims.Audience) == 0 && slices.ContainsFunc(claims.Scope, v.matchesAppAudience) {
+		return nil
 	}
-
-	trusted := []string{v.xsAppName, v.clientID}
-	for _, t := range trusted {
-		if _, ok := audiences[t]; ok {
-			return nil
-		}
-		// Support XSUAA broker clone audience format ("<clone>|<clientid>").
-		if strings.Contains(t, "!b") {
-			suffix := "|" + t
-			for aud := range audiences {
-				if strings.HasSuffix(aud, suffix) {
-					return nil
-				}
-			}
-		}
-	}
-
 	return errors.New("invalid aud claim: token is not issued for this application")
+}
+
+func (v *TokenValidator) matchesAppAudience(candidate string) bool {
+	candidate = strings.TrimSpace(candidate)
+	return candidate == v.xsAppName ||
+		candidate == v.clientID ||
+		strings.HasPrefix(candidate, v.xsAppName+".") ||
+		strings.HasPrefix(candidate, v.clientID+".")
 }
 
 func isTrustedDomain(host, trustedDomain string) bool {

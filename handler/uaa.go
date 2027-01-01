@@ -42,7 +42,11 @@ func (h *Handler) GetCurrentUserScopes(c *gin.Context) {
 		Fail(c, 403, "no authentication claims found")
 		return
 	}
-	uaaClaims := claims.(auth.UaaClaims)
+	uaaClaims, ok := claims.(auth.UaaClaims)
+	if !ok {
+		Fail(c, 403, "no authentication claims found")
+		return
+	}
 
 	if h.xsAppName == "" {
 		Fail(c, 500, "application scope prefix is not configured")

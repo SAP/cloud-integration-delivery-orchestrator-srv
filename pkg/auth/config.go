@@ -31,6 +31,7 @@ func (c *XsuaaConfig) JWKSURL() string      { return c.AuthURL + "/token_keys" }
 // LoadXsuaaConfig parses and validates the bound xsuaa (plan="application")
 // credentials from the CF runtime VCAP environment.
 func LoadXsuaaConfig(appEnv *cfenv.App) (*XsuaaConfig, error) {
+	// 1. Locate the xsuaa (plan="application") service binding.
 	if appEnv == nil {
 		return nil, fmt.Errorf("auth: CF application environment is not initialized")
 	}
@@ -50,6 +51,7 @@ func LoadXsuaaConfig(appEnv *cfenv.App) (*XsuaaConfig, error) {
 		return nil, fmt.Errorf("auth: failed to find xsuaa service binding with plan 'application'")
 	}
 
+	// 2. Read and normalize credentials from the binding.
 	clientID, _ := appSvc.CredentialString("clientid")
 	clientSecret, _ := appSvc.CredentialString("clientsecret")
 	authURL, _ := appSvc.CredentialString("url")
@@ -82,6 +84,8 @@ func LoadXsuaaConfig(appEnv *cfenv.App) (*XsuaaConfig, error) {
 		TenantMode:      tenantMode,
 		VerificationKey: strings.TrimSpace(verificationKey),
 	}
+
+	// 3. Enforce required fields and dedicated-only tenant mode (fail-closed).
 	if cfg.ClientID == "" || cfg.ClientSecret == "" || cfg.AuthURL == "" || cfg.UaaDomain == "" || cfg.XSAppName == "" {
 		return nil, fmt.Errorf("auth: incomplete XSUAA application-plan credentials (require clientid, clientsecret, url, uaadomain, xsappname)")
 	}
