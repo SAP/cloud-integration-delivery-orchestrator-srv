@@ -267,13 +267,18 @@ func (s *Service) UpdateDeliveryRule(
 		return resource.WriteResult[DeliveryRule]{}, err
 	}
 
+	if opts.HasBaseRev && opts.BaseRevision != existing.Revision {
+		return resource.WriteResult[DeliveryRule]{
+			DryRun:     opts.DryRun,
+			Violations: []resource.Issue{},
+			Warnings:   []resource.Issue{},
+		}, ErrRuleRevisionConflict
+	}
+
 	res, topo, err := s.previewDeliveryRule(ctx, pathName, def, &existing)
 	res.DryRun = opts.DryRun
 	if err != nil {
 		return res, err
-	}
-	if opts.HasBaseRev && opts.BaseRevision != existing.Revision {
-		return res, ErrRuleRevisionConflict
 	}
 	if opts.DryRun {
 		return res, nil

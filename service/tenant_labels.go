@@ -438,6 +438,17 @@ func (s *Service) previewLabelsForNewTenant(ctx context.Context, tenantName stri
 	}
 	envAfter := envBefore
 	envAfter.Tenants = maps.Clone(envBefore.Tenants)
+	// Preserve topology.Env's unique-tenant-name invariant in the hypothetical
+	// post-create snapshot without skipping I4 admission (P7-R2-M1): if an
+	// active tenant already owns tenantName, replace it in envAfter so
+	// pkg/topology.newResolver deterministically binds tenantByName[tenantName]
+	// to synthetic ID=0 (closing both Go map nondeterminism and POST-vs-DELETE
+	// TOCTOU skipping I4).
+	for id, existing := range envAfter.Tenants {
+		if existing.Name == tenantName {
+			delete(envAfter.Tenants, id)
+		}
+	}
 	envAfter.Tenants[0] = topology.TenantInfo{
 		ID:             0,
 		Name:           tenantName,

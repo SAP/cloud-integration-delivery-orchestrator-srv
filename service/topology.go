@@ -522,6 +522,18 @@ func (s *Service) UpdateTopology(
 		return TopologyWriteResult{}, err
 	}
 
+	if opts.HasBaseRev && opts.BaseRevision != cur.Topology.CurrentRevision {
+		return TopologyWriteResult{
+			WriteResult: resource.WriteResult[DeliveryTopology]{
+				DryRun:     opts.DryRun,
+				Violations: []topology.Issue{},
+				Warnings:   []topology.Issue{},
+			},
+			Rejections: []topology.Issue{},
+			Changes:    []topology.TopologyChange{},
+		}, ErrTopologyRevisionConflict
+	}
+
 	needTms := def.TransportMode == db.TransportModeTMS || cur.Revision.Definition.TransportMode == db.TransportModeTMS
 	env, err := s.TopologyEnv(ctx, needTms)
 	if err != nil {
@@ -547,9 +559,6 @@ func (s *Service) UpdateTopology(
 			Path:    "name",
 			Message: fmt.Sprintf("topology name %q is immutable and cannot be changed to %q", cur.Topology.Name, def.Name),
 		})
-	}
-	if opts.HasBaseRev && opts.BaseRevision != cur.Topology.CurrentRevision {
-		return buildTopologyWriteResult(opts.DryRun, p, &predicted), ErrTopologyRevisionConflict
 	}
 	if opts.DryRun {
 		return buildTopologyWriteResult(true, p, &predicted), nil

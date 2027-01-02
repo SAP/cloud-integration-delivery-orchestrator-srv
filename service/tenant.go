@@ -285,13 +285,22 @@ func (s *Service) UpdateCpiTenant(
 		return TenantWriteResult{}, err
 	}
 
+	if opts.HasBaseRev && opts.BaseRevision != existing.Revision {
+		return TenantWriteResult{
+			WriteResult: resource.WriteResult[CpiTenant]{
+				DryRun:     opts.DryRun,
+				Violations: []resource.Issue{},
+				Warnings:   []resource.Issue{},
+			},
+			Changes:          []LabelMembershipChange{},
+			ExecutionChanges: []LabelExecutionChange{},
+		}, ErrTenantRevisionConflict
+	}
+
 	res, err := s.previewTenant(ctx, pathName, def, &existing)
 	res.DryRun = opts.DryRun
 	if err != nil {
 		return res, err
-	}
-	if opts.HasBaseRev && opts.BaseRevision != existing.Revision {
-		return res, ErrTenantRevisionConflict
 	}
 	if opts.DryRun {
 		return res, nil

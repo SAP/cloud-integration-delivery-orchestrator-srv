@@ -156,3 +156,73 @@ func TestP7_ImmutableCfIdentityAndSpaceOrgMismatch(t *testing.T) {
 		t.Fatalf("label update must never mutate CF identity or lifecycle state: %+v", gotFinal)
 	}
 }
+
+// TestP7_CreateTenantDuplicateNameWithLabels_Deterministic verifies P7-R2-M1:
+// posting a duplicate tenant name with labels never flips randomly between 400
+// and 409 due to Go map iteration order in pkg/topology.newResolver:
+//   - duplicate name + labels that violate I4 → deterministically Stage 2 (400 / dryRun violations)
+//   - duplicate name + valid non-conflicting labels → deterministically Stage 3 (409 ErrTenantNameExists)
+func TestP7_CreateTenantDuplicateNameWithLabels_Deterministic(t *testing.T) {
+	database := newTestDB(t)
+	if err := database.AutoMigrate(&db.DeliveryTopology{}, &db.DeliveryTopologyRevision{}, &db.DeliveryRule{}); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	ctx := context.Background()
+	l, _ := zap.NewDevelopment()
+	svc := &Service{DB: database, Logger: l.Sugar()}
+
+	const (
+		orgA   = "11111111-1111-1111-1111-111111111111"
+		orgB   = "22222222-2222-2222-2222-222222222222"
+		spaceA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	)
+	if _, err := svc.CreateCpiTenant(ctx, tenant.Definition{
+		Name:          "dev-a",
+		CfApiEndpoint: "https://api.cf.example.com",
+		CfOrg:         orgA,
+		CfSpace:       spaceA,
+	}, "alice", false); err != nil {
+		t.Fatalf("create dev-a: %v", err)
+	}
+	if _, err := svc.CreateTopology(ctx, db.TopologyDefinition{
+		Name:          "main-topo",
+		TransportMode: db.TransportModeDirect,
+		Stages: []db.TopologyStage{
+			{Name: "dev", Members: db.TopologyMembers{Tenants: []string{"dev-a"}}},
+			{Name: "prod", Upstream: "dev", Members: db.TopologyMembers{Selector: map[string]string{"env": "prod"}}},
+		},
+	}, "alice", false); err != nil {
+		t.Fatalf("create topology: %v", err)
+	}
+
+	// Case 1: duplicate name + labels violating I4 (explicitly in "dev" AND selector matches "prod").
+	// Stage 2 (400 I4) must deterministically precede Stage 3 (409) in both dryRun and apply.
+	dupViolatingI4 := tenant.Definition{
+		Name:          "dev-a",
+		Labels:        map[string]string{"env": "prod"},
+		CfApiEndpoint: "https://api.cf.example.com",
+		CfOrg:         orgB,
+		CfSpace:       spaceA,
+	}
+	// Case 2: duplicate name + non-conflicting labels → Stage 2 clean, Stage 3 deterministically returns 409.
+	dupValidLabels := tenant.Definition{
+		Name:          "dev-a",
+		Labels:        map[string]string{"env": "staging"},
+		CfApiEndpoint: "https://api.cf.example.com",
+		CfOrg:         orgB,
+		CfSpace:       spaceA,
+	}
+	for i := 0; i < 20; i++ {
+		if res, err := svc.CreateCpiTenant(ctx, dupViolatingI4, "bob", true); err != nil || len(res.Violations) == 0 {
+			t.Fatalf("iter %d dry=true I4: want 0 err with I4 violation, got err=%v violations=%+v", i, err, res.Violations)
+		}
+		if res, err := svc.CreateCpiTenant(ctx, dupViolatingI4, "bob", false); !errors.Is(err, ErrTenantInvalid) || len(res.Violations) == 0 {
+			t.Fatalf("iter %d dry=false I4: want ErrTenantInvalid with I4 violation, got err=%v violations=%+v", i, err, res.Violations)
+		}
+		for _, dry := range []bool{true, false} {
+			if res, err := svc.CreateCpiTenant(ctx, dupValidLabels, "bob", dry); !errors.Is(err, ErrTenantNameExists) {
+				t.Fatalf("iter %d dry=%v valid labels: want ErrTenantNameExists (409), got err=%v violations=%+v", i, dry, err, res.Violations)
+			}
+		}
+	}
+}
