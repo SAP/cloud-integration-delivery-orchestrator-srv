@@ -229,7 +229,7 @@ func TestParsePackageIDs(t *testing.T) {
 // =============================================================================
 
 // setupQueryTestData seeds tenants, rule, and a completed snapshot for query tests.
-func setupQueryTestData(t *testing.T) (ruleID uint, sourceTenantID uint, comparedTenantIDs []uint) {
+func setupQueryTestData(t *testing.T) (ruleName string, sourceTenantID uint, comparedTenantIDs []uint) {
 	t.Helper()
 	tc := newTestCleanup(t)
 
@@ -285,7 +285,7 @@ func setupQueryTestData(t *testing.T) (ruleID uint, sourceTenantID uint, compare
 		},
 	}
 	seedSnapshot(t, snap)
-	return rule.ID, source.ID, []uint{target1.ID, target2.ID}
+	return rule.Name, source.ID, []uint{target1.ID, target2.ID}
 }
 
 func TestQueryVersionCompare_NoSnapshot(t *testing.T) {
@@ -294,7 +294,7 @@ func TestQueryVersionCompare_NoSnapshot(t *testing.T) {
 	rule := seedRule(t, tc, "empty-rule", source, []db.CpiTenant{source}, true)
 
 	svc := newTestService(nil)
-	resp, err := svc.QueryVersionCompare(rule.ID, VersionCompareQueryParams{DesignTime: true, RunTime: true})
+	resp, err := svc.QueryVersionCompare(context.Background(), rule.Name, VersionCompareQueryParams{DesignTime: true, RunTime: true})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -315,7 +315,7 @@ func TestQueryVersionCompare_RunningStatus(t *testing.T) {
 	})
 
 	svc := newTestService(nil)
-	resp, err := svc.QueryVersionCompare(rule.ID, VersionCompareQueryParams{DesignTime: true, RunTime: true})
+	resp, err := svc.QueryVersionCompare(context.Background(), rule.Name, VersionCompareQueryParams{DesignTime: true, RunTime: true})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -331,7 +331,7 @@ func TestQueryVersionCompare_FullResult(t *testing.T) {
 	ruleID, sourceID, _ := setupQueryTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.QueryVersionCompare(ruleID, VersionCompareQueryParams{
+	resp, err := svc.QueryVersionCompare(context.Background(), ruleID, VersionCompareQueryParams{
 		DesignTime: true,
 		RunTime:    true,
 	})
@@ -383,7 +383,7 @@ func TestQueryVersionCompare_MatchComputation(t *testing.T) {
 	ruleID, sourceID, comparedIDs := setupQueryTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.QueryVersionCompare(ruleID, VersionCompareQueryParams{
+	resp, err := svc.QueryVersionCompare(context.Background(), ruleID, VersionCompareQueryParams{
 		DesignTime: true,
 		RunTime:    true,
 	})
@@ -436,7 +436,7 @@ func TestQueryVersionCompare_DesignTimeDraft(t *testing.T) {
 	ruleID, sourceID, _ := setupQueryTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.QueryVersionCompare(ruleID, VersionCompareQueryParams{DesignTime: true})
+	resp, err := svc.QueryVersionCompare(context.Background(), ruleID, VersionCompareQueryParams{DesignTime: true})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -462,7 +462,7 @@ func TestQueryVersionCompare_FilterDesignTimeOnly(t *testing.T) {
 	ruleID, _, comparedIDs := setupQueryTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.QueryVersionCompare(ruleID, VersionCompareQueryParams{
+	resp, err := svc.QueryVersionCompare(context.Background(), ruleID, VersionCompareQueryParams{
 		DesignTime: true,
 		RunTime:    false,
 	})
@@ -501,7 +501,7 @@ func TestQueryVersionCompare_FilterRuntimeOnly(t *testing.T) {
 	ruleID, _, _ := setupQueryTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.QueryVersionCompare(ruleID, VersionCompareQueryParams{
+	resp, err := svc.QueryVersionCompare(context.Background(), ruleID, VersionCompareQueryParams{
 		DesignTime: false,
 		RunTime:    true,
 	})
@@ -527,7 +527,7 @@ func TestQueryVersionCompare_FilterMismatchOnly(t *testing.T) {
 	ruleID, _, _ := setupQueryTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.QueryVersionCompare(ruleID, VersionCompareQueryParams{
+	resp, err := svc.QueryVersionCompare(context.Background(), ruleID, VersionCompareQueryParams{
 		DesignTime:   true,
 		RunTime:      true,
 		MismatchOnly: true,
@@ -569,7 +569,7 @@ func TestQueryVersionCompare_FilterByPackageIDs(t *testing.T) {
 	ruleID, _, _ := setupQueryTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.QueryVersionCompare(ruleID, VersionCompareQueryParams{
+	resp, err := svc.QueryVersionCompare(context.Background(), ruleID, VersionCompareQueryParams{
 		PackageIDs: []string{"pkg2"},
 		DesignTime: true,
 		RunTime:    true,
@@ -593,7 +593,7 @@ func TestQueryVersionCompare_FilterByPackageIDs(t *testing.T) {
 func TestTriggerVersionCompare_RuleNotFound(t *testing.T) {
 	svc := newTestService(nil)
 
-	_, err := svc.TriggerVersionCompare(99999, "user")
+	_, err := svc.TriggerVersionCompare(context.Background(), "no-such-rule", "user")
 	if err == nil {
 		t.Fatal("expected error for nonexistent rule")
 	}
@@ -620,7 +620,7 @@ func TestTriggerVersionCompare_FirstTrigger(t *testing.T) {
 	}
 	svc := newTestService(factory)
 
-	result, err := svc.TriggerVersionCompare(rule.ID, "test-user")
+	result, err := svc.TriggerVersionCompare(context.Background(), rule.Name, "test-user")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -658,7 +658,7 @@ func TestTriggerVersionCompare_Conflict(t *testing.T) {
 	})
 
 	svc := newTestService(nil)
-	result, err := svc.TriggerVersionCompare(rule.ID, "user2")
+	result, err := svc.TriggerVersionCompare(context.Background(), rule.Name, "user2")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -683,7 +683,7 @@ func TestTriggerVersionCompare_RateLimited(t *testing.T) {
 	})
 
 	svc := newTestService(nil)
-	result, err := svc.TriggerVersionCompare(rule.ID, "user2")
+	result, err := svc.TriggerVersionCompare(context.Background(), rule.Name, "user2")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -716,7 +716,7 @@ func TestTriggerVersionCompare_CooldownExpired(t *testing.T) {
 	}
 	svc := newTestService(factory)
 
-	result, err := svc.TriggerVersionCompare(rule.ID, "user2")
+	result, err := svc.TriggerVersionCompare(context.Background(), rule.Name, "user2")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1322,7 +1322,7 @@ func TestTrigger_WithIncludedPackagesFilter(t *testing.T) {
 	}
 
 	// Trigger
-	result, err := svc.TriggerVersionCompare(rule.ID, "test@test.com")
+	result, err := svc.TriggerVersionCompare(context.Background(), rule.Name, "test@test.com")
 	if err != nil {
 		t.Fatalf("TriggerVersionCompare failed: %v", err)
 	}
@@ -1333,7 +1333,7 @@ func TestTrigger_WithIncludedPackagesFilter(t *testing.T) {
 	waitForSnapshotComplete(t, rule.ID, 5*time.Second)
 
 	// Query and verify TemplatePkg is excluded
-	resp, err := svc.QueryVersionCompare(rule.ID, VersionCompareQueryParams{
+	resp, err := svc.QueryVersionCompare(context.Background(), rule.Name, VersionCompareQueryParams{
 		DesignTime: true,
 		RunTime:    true,
 	})
@@ -1388,7 +1388,7 @@ func TestTrigger_EmptyWhitelistIncludesAll(t *testing.T) {
 	svc := newTestService(factory)
 
 	// Whitelist is empty → should include all packages
-	result, err := svc.TriggerVersionCompare(rule.ID, "test@test.com")
+	result, err := svc.TriggerVersionCompare(context.Background(), rule.Name, "test@test.com")
 	if err != nil {
 		t.Fatalf("TriggerVersionCompare failed: %v", err)
 	}
@@ -1398,7 +1398,7 @@ func TestTrigger_EmptyWhitelistIncludesAll(t *testing.T) {
 
 	waitForSnapshotComplete(t, rule.ID, 5*time.Second)
 
-	resp, err := svc.QueryVersionCompare(rule.ID, VersionCompareQueryParams{
+	resp, err := svc.QueryVersionCompare(context.Background(), rule.Name, VersionCompareQueryParams{
 		DesignTime: true,
 	})
 	if err != nil {
@@ -1416,7 +1416,7 @@ func TestTrigger_EmptyWhitelistIncludesAll(t *testing.T) {
 // =============================================================================
 
 // setupPreviewTestData creates a snapshot with mismatches of various types for preview tests.
-func setupPreviewTestData(t *testing.T) (ruleID uint, snapshotCompletedAt time.Time, tc *testCleanup) {
+func setupPreviewTestData(t *testing.T) (ruleName string, snapshotCompletedAt time.Time, tc *testCleanup) {
 	t.Helper()
 	tc = newTestCleanup(t)
 
@@ -1492,14 +1492,14 @@ func setupPreviewTestData(t *testing.T) (ruleID uint, snapshotCompletedAt time.T
 	}
 	seedSnapshot(t, snap)
 
-	return rule.ID, now, tc
+	return rule.Name, now, tc
 }
 
 func TestPreviewDR_Basic(t *testing.T) {
 	ruleID, _, _ := setupPreviewTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.PreviewDRFromMismatch(ruleID)
+	resp, err := svc.PreviewDRFromMismatch(context.Background(), ruleID)
 	if err != nil {
 		t.Fatalf("PreviewDRFromMismatch failed: %v", err)
 	}
@@ -1526,7 +1526,7 @@ func TestPreviewDR_DraftDetection(t *testing.T) {
 	ruleID, _, _ := setupPreviewTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.PreviewDRFromMismatch(ruleID)
+	resp, err := svc.PreviewDRFromMismatch(context.Background(), ruleID)
 	if err != nil {
 		t.Fatalf("PreviewDRFromMismatch failed: %v", err)
 	}
@@ -1554,7 +1554,7 @@ func TestPreviewDR_VersionPatternDetection(t *testing.T) {
 	ruleID, _, _ := setupPreviewTestData(t)
 	svc := newTestService(nil)
 
-	resp, err := svc.PreviewDRFromMismatch(ruleID)
+	resp, err := svc.PreviewDRFromMismatch(context.Background(), ruleID)
 	if err != nil {
 		t.Fatalf("PreviewDRFromMismatch failed: %v", err)
 	}
@@ -1638,7 +1638,7 @@ func TestPreviewDR_DuplicateDetection(t *testing.T) {
 	})
 
 	svc := newTestService(nil)
-	resp, err := svc.PreviewDRFromMismatch(rule.ID)
+	resp, err := svc.PreviewDRFromMismatch(context.Background(), rule.Name)
 	if err != nil {
 		t.Fatalf("PreviewDRFromMismatch failed: %v", err)
 	}
@@ -1703,7 +1703,7 @@ func TestPreviewDR_NoMismatch(t *testing.T) {
 	seedSnapshot(t, snap)
 
 	svc := newTestService(nil)
-	_, err := svc.PreviewDRFromMismatch(rule.ID)
+	_, err := svc.PreviewDRFromMismatch(context.Background(), rule.Name)
 	if err == nil {
 		t.Fatal("PreviewDRFromMismatch with no mismatches should return error")
 	}
@@ -1715,7 +1715,7 @@ func TestPreviewDR_NoSnapshot(t *testing.T) {
 	rule := seedRule(t, tc, "nosnap-rule-"+t.Name(), source, []db.CpiTenant{source}, true)
 
 	svc := newTestService(nil)
-	_, err := svc.PreviewDRFromMismatch(rule.ID)
+	_, err := svc.PreviewDRFromMismatch(context.Background(), rule.Name)
 	if err == nil {
 		t.Fatal("PreviewDRFromMismatch with no snapshot should return error")
 	}
@@ -1725,7 +1725,7 @@ func TestPreviewDR_NoSnapshot(t *testing.T) {
 // Phase 2 Tests: CreateDRFromMismatch
 // =============================================================================
 
-func setupCreateTestData(t *testing.T) (ruleID uint, snapshotID uint, snapshotCompletedAt time.Time, sourceID uint, tc *testCleanup) {
+func setupCreateTestData(t *testing.T) (ruleName string, snapshotID uint, snapshotCompletedAt time.Time, sourceID uint, tc *testCleanup) {
 	t.Helper()
 	tc = newTestCleanup(t)
 
@@ -1777,7 +1777,7 @@ func setupCreateTestData(t *testing.T) (ruleID uint, snapshotID uint, snapshotCo
 		},
 	})
 
-	return rule.ID, snap.ID, now, source.ID, tc
+	return rule.Name, snap.ID, now, source.ID, tc
 }
 
 func TestCreateDR_Basic(t *testing.T) {
@@ -1915,7 +1915,7 @@ func TestCreateDR_JiraRequired(t *testing.T) {
 		JiraLink:            "",
 		ArtifactKeys:        []ArtifactKey{{ArtifactID: "jira-iflow", PackageID: "pkg1"}},
 	}
-	_, err := svc.CreateDRFromMismatch(context.Background(), rule.ID, req, "test-user")
+	_, err := svc.CreateDRFromMismatch(context.Background(), rule.Name, req, "test-user")
 	if err == nil {
 		t.Fatal("CreateDRFromMismatch without JIRA when required should fail")
 	}
@@ -1927,7 +1927,7 @@ func TestCreateDR_JiraRequired(t *testing.T) {
 	svc2 := newTestService(factory)
 
 	req.JiraLink = "https://jira.example.com/PROJ-123"
-	resp, err := svc2.CreateDRFromMismatch(context.Background(), rule.ID, req, "test-user")
+	resp, err := svc2.CreateDRFromMismatch(context.Background(), rule.Name, req, "test-user")
 	if err != nil {
 		t.Fatalf("CreateDRFromMismatch with JIRA should succeed: %v", err)
 	}
@@ -2032,7 +2032,7 @@ func TestCreateDR_DuplicateIncluded(t *testing.T) {
 
 	// Preview should show it as duplicate
 	svc := newTestService(nil)
-	preview, err := svc.PreviewDRFromMismatch(rule.ID)
+	preview, err := svc.PreviewDRFromMismatch(context.Background(), rule.Name)
 	if err != nil {
 		t.Fatalf("Preview failed: %v", err)
 	}
@@ -2051,7 +2051,7 @@ func TestCreateDR_DuplicateIncluded(t *testing.T) {
 		SnapshotCompletedAt: now,
 		ArtifactKeys:        []ArtifactKey{{ArtifactID: "dup-allowed-iflow", PackageID: "pkg1"}},
 	}
-	resp, err := svc2.CreateDRFromMismatch(context.Background(), rule.ID, req, "test-user")
+	resp, err := svc2.CreateDRFromMismatch(context.Background(), rule.Name, req, "test-user")
 	if err != nil {
 		t.Fatalf("CreateDRFromMismatch with duplicate selection should succeed: %v", err)
 	}
@@ -2143,7 +2143,7 @@ func TestCreateDR_VersionDowngradeSkip(t *testing.T) {
 		},
 	}
 
-	resp, err := svc.CreateDRFromMismatch(context.Background(), rule.ID, req, "test-user")
+	resp, err := svc.CreateDRFromMismatch(context.Background(), rule.Name, req, "test-user")
 	// InsertTenantOps strict check: if any selected artifact would downgrade, the whole batch is rejected.
 	// The caller must remove the downgrade artifact and retry — no partial creation.
 	if err == nil {

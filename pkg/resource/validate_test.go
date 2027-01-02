@@ -73,3 +73,55 @@ func TestValidateLabels(t *testing.T) {
 		t.Fatalf("validation must not normalize keys or values: %v (%v)", labels, err)
 	}
 }
+
+func TestValidateUUID(t *testing.T) {
+	if err := ValidateUUID("cfOrg", "11111111-2222-3333-4444-abcdef012345"); err != nil {
+		t.Fatalf("valid lowercase UUID rejected: %v", err)
+	}
+	for _, bad := range []string{
+		"",
+		"11111111-2222-3333-4444-ABCDEF012345", // uppercase rejected without silent mutation
+		" 11111111-2222-3333-4444-abcdef012345",
+		"11111111-2222-3333-4444-abcdef012345 ",
+		"not-a-uuid",
+		"11111111222233334444abcdef012345",
+	} {
+		if err := ValidateUUID("cfOrg", bad); err == nil {
+			t.Errorf("invalid UUID %q accepted", bad)
+		}
+	}
+}
+
+func TestValidateCfEndpoint(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"https://api.cf.eu10.hana.ondemand.com", "https://api.cf.eu10.hana.ondemand.com"},
+		{"HTTPS://API.CF.EU10.HANA.ONDEMAND.COM///", "https://api.cf.eu10.hana.ondemand.com"},
+		{"http://127.0.0.1:8080/", "http://127.0.0.1:8080"},
+	}
+	for _, tc := range valid {
+		got, err := ValidateCfEndpoint(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("ValidateCfEndpoint(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		" https://api.cf.example",
+		"https://api.cf.example ",
+		"ftp://api.cf.example",
+		"api.cf.example",
+		"https://user:pass@api.cf.example",
+		"https://api.cf.example?foo=bar",
+		"https://api.cf.example#frag",
+		"https://api.cf.example/v3",
+		"https://api.cf.example/v3/",
+		"https://api.cf.example/a/b",
+	} {
+		if got, err := ValidateCfEndpoint(bad); err == nil {
+			t.Errorf("ValidateCfEndpoint(%q) = %q, want error", bad, got)
+		}
+	}
+}

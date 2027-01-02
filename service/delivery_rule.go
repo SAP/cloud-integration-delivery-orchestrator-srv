@@ -23,7 +23,6 @@ import (
 
 const (
 	RuleIssueInvalidName           resource.IssueCode = "INVALID_NAME"
-	RuleIssueNameExists            resource.IssueCode = "RULE_NAME_EXISTS"
 	RuleIssueNameImmutable         resource.IssueCode = "RULE_NAME_IMMUTABLE"
 	RuleIssueLabelsInvalid         resource.IssueCode = "LABELS_INVALID"
 	RuleIssueInvalidVersionPattern resource.IssueCode = "INVALID_VERSION_PATTERN"
@@ -177,7 +176,7 @@ func (s *Service) GetDeliveryRule(ctx context.Context, name string) (DeliveryRul
 	return toDeliveryRule(row), nil
 }
 
-func (s *Service) ResolveDeliveryRuleIDByName(ctx context.Context, name string) (uint, error) {
+func (s *Service) resolveDeliveryRuleID(ctx context.Context, name string) (uint, error) {
 	var rule db.DeliveryRule
 	if err := s.DB.WithContext(ctx).Select("id").Where("name = ?", name).First(&rule).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -205,12 +204,22 @@ func (s *Service) CreateDeliveryRule(ctx context.Context, def DeliveryRuleDefini
 		return res, err
 	}
 	if dryRun {
+		if len(res.Violations) == 0 && def.Name != "" {
+			var count int64
+			if err := s.DB.WithContext(ctx).Model(&db.DeliveryRule{}).Where("name = ?", def.Name).Count(&count).Error; err != nil {
+				return res, err
+			}
+			if count > 0 {
+				return res, fmt.Errorf("%w: %q", ErrRuleNameExists, def.Name)
+			}
+		}
 		return res, nil
 	}
 	if len(res.Violations) > 0 {
 		return res, ErrRuleInvalid
 	}
 
+	// Real create relies directly on PostgreSQL ux_delivery_rules_name.
 	saved, err := s.applyCreateDeliveryRule(ctx, def, topo.Name, user, &res)
 	if err != nil {
 		return res, err
@@ -331,21 +340,9 @@ func (s *Service) previewDeliveryRule(
 			topo = &t
 		}
 	}
-	if existing == nil && def.Name != "" {
-		var count int64
-		if err := s.DB.WithContext(ctx).Model(&db.DeliveryRule{}).Where("name = ?", def.Name).Count(&count).Error; err != nil {
-			return res, nil, err
-		}
-		if count > 0 {
-			res.Violations = append(res.Violations, resource.Issue{
-				Code:    RuleIssueNameExists,
-				Path:    "name",
-				Message: fmt.Sprintf("delivery rule name %q already exists", def.Name),
-			})
-		}
-	}
-
 	// Step 3: Predicted state (changed + target revision).
+	// Name uniqueness (409 Conflict) is checked in CreateDeliveryRule so
+	// res.Violations stays strictly 400-class admission issues (AIP-133 / K8s).
 	var topoID *uint
 	if topo != nil {
 		id := topo.ID

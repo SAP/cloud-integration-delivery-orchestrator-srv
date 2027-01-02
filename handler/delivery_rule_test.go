@@ -125,10 +125,10 @@ func TestDeliveryRule_DeclarativeLifecycle(t *testing.T) {
 		t.Fatalf("export YAML failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// 8. Duplicate POST → 400 RULE_INVALID (RULE_NAME_EXISTS)
+	// 8. Duplicate POST → 409 Conflict RULE_NAME_EXISTS (P7 Decision 2 / P7-M1)
 	w = call(r, "POST", "/api/v1/deliveryRule", "application/yaml", ruleYAML, allScopes)
-	if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "RULE_NAME_EXISTS") {
-		t.Fatalf("duplicate create must fail with RULE_NAME_EXISTS, got %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "RULE_NAME_EXISTS") {
+		t.Fatalf("duplicate create must return 409 RULE_NAME_EXISTS, got %d %s", w.Code, w.Body.String())
 	}
 
 	// 9. No-op PUT with baseRevision=1 → changed: false, revision stays 1

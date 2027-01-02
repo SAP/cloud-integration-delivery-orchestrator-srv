@@ -10,6 +10,7 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/handler"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/migration"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/auth"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cas"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
@@ -41,7 +42,7 @@ func main() {
 		panic("failed to connect database: " + err.Error())
 	}
 
-	if err := db.RunDataMigrations(database); err != nil {
+	if err := migration.Run(database); err != nil {
 		panic("failed to run data migrations: " + err.Error())
 	}
 

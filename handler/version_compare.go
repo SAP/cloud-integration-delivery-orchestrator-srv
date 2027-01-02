@@ -10,29 +10,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func (h *Handler) resolveRuleIDParam(ctx *gin.Context) (uint, bool) {
+// TriggerVersionCompareHandler handles POST /api/v1/deliveryRule/:name/versionCompare/trigger
+func (h *Handler) TriggerVersionCompareHandler(ctx *gin.Context) {
 	name := ctx.Param("name")
 	if name == "" {
 		Fail(ctx, http.StatusBadRequest, "rule name is required")
-		return 0, false
-	}
-	id, err := h.svc.ResolveDeliveryRuleIDByName(ctx.Request.Context(), name)
-	if err != nil {
-		FailErr(ctx, err)
-		return 0, false
-	}
-	return id, true
-}
-
-// TriggerVersionCompareHandler handles POST /api/v1/deliveryRule/:name/versionCompare/trigger
-func (h *Handler) TriggerVersionCompareHandler(ctx *gin.Context) {
-	id, ok := h.resolveRuleIDParam(ctx)
-	if !ok {
 		return
 	}
 
 	triggeredBy := service.UserEmail(ctx)
-	result, err := h.svc.TriggerVersionCompare(id, triggeredBy)
+	result, err := h.svc.TriggerVersionCompare(ctx.Request.Context(), name, triggeredBy)
 	if err != nil {
 		FailErr(ctx, err)
 		return
@@ -50,8 +37,9 @@ func (h *Handler) TriggerVersionCompareHandler(ctx *gin.Context) {
 
 // QueryVersionCompareHandler handles GET /api/v1/deliveryRule/:name/versionCompare
 func (h *Handler) QueryVersionCompareHandler(ctx *gin.Context) {
-	id, ok := h.resolveRuleIDParam(ctx)
-	if !ok {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "rule name is required")
 		return
 	}
 
@@ -62,9 +50,9 @@ func (h *Handler) QueryVersionCompareHandler(ctx *gin.Context) {
 		MismatchOnly: ctx.Query("mismatchOnly") == "true",
 	}
 
-	resp, err := h.svc.QueryVersionCompare(id, params)
+	resp, err := h.svc.QueryVersionCompare(ctx.Request.Context(), name, params)
 	if err != nil {
-		Fail(ctx, http.StatusInternalServerError, err.Error())
+		FailErr(ctx, err)
 		return
 	}
 
@@ -126,12 +114,13 @@ func (h *Handler) UpdateIncludedPackagesHandler(ctx *gin.Context) {
 
 // HandlePreviewDRFromMismatch handles GET /api/v1/deliveryRule/:name/versionCompare/previewDR
 func (h *Handler) HandlePreviewDRFromMismatch(ctx *gin.Context) {
-	id, ok := h.resolveRuleIDParam(ctx)
-	if !ok {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "rule name is required")
 		return
 	}
 
-	resp, err := h.svc.PreviewDRFromMismatch(id)
+	resp, err := h.svc.PreviewDRFromMismatch(ctx.Request.Context(), name)
 	if err != nil {
 		FailErr(ctx, err)
 		return
@@ -142,8 +131,9 @@ func (h *Handler) HandlePreviewDRFromMismatch(ctx *gin.Context) {
 
 // HandleCreateDRFromMismatch handles POST /api/v1/deliveryRule/:name/versionCompare/createDR
 func (h *Handler) HandleCreateDRFromMismatch(ctx *gin.Context) {
-	id, ok := h.resolveRuleIDParam(ctx)
-	if !ok {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "rule name is required")
 		return
 	}
 
@@ -154,7 +144,7 @@ func (h *Handler) HandleCreateDRFromMismatch(ctx *gin.Context) {
 	}
 
 	user := service.UserID(ctx)
-	resp, err := h.svc.CreateDRFromMismatch(ctx.Request.Context(), id, req, user)
+	resp, err := h.svc.CreateDRFromMismatch(ctx.Request.Context(), name, req, user)
 	if err != nil {
 		FailErr(ctx, err)
 		return

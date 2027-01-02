@@ -215,12 +215,19 @@ func (s *Service) CreateCpiTenant(
 		return res, err
 	}
 	if dryRun {
+		if len(res.Violations) == 0 {
+			if err := s.checkTenantUnique(ctx, res.def); err != nil {
+				return res, err
+			}
+		}
 		return res, nil
 	}
 	if len(res.Violations) > 0 {
 		return res, ErrTenantInvalid
 	}
 
+	// Real create relies directly on PostgreSQL partial unique indexes
+	// (ux_cpi_tenants_name, ux_cf_identity) without an extra pre-flight COUNT.
 	saved, err := s.applyCreateTenant(ctx, res.def, user)
 	if err != nil {
 		return res, err
@@ -231,7 +238,7 @@ func (s *Service) CreateCpiTenant(
 }
 
 // UpdateCpiTenant previews (dryRun) or updates a CpiTenant addressed by its
-// immutable :name, mirroring UpdateDeliveryRule and UpdateTopologyByName
+// immutable :name, mirroring UpdateDeliveryRule and UpdateTopology
 // (RFC 032 P7 Decisions 2, 3, 4).
 //
 // Name and CF identity (cfApiEndpoint, cfOrg, cfSpace) are immutable after
@@ -334,37 +341,9 @@ func (s *Service) previewTenant(
 	res.Violations = append(res.Violations, structuralIssues...)
 
 	if existing == nil {
-		// Step 2 (Create): Local DB uniqueness (partial unique indexes remain the final guard).
-		if normDef.Name != "" {
-			var n int64
-			if err := s.DB.WithContext(ctx).Model(&db.CpiTenant{}).Where("name = ?", normDef.Name).Count(&n).Error; err != nil {
-				return res, err
-			}
-			if n > 0 {
-				res.Violations = append(res.Violations, resource.Issue{
-					Code:    tenant.IssueNameExists,
-					Path:    "name",
-					Message: fmt.Sprintf("tenant name %q already exists", normDef.Name),
-				})
-			}
-		}
-		if normDef.CfApiEndpoint != "" && normDef.CfOrg != "" {
-			var n int64
-			if err := s.DB.WithContext(ctx).Model(&db.CpiTenant{}).
-				Where("cf_api_endpoint = ? AND cf_org = ?", normDef.CfApiEndpoint, normDef.CfOrg).
-				Count(&n).Error; err != nil {
-				return res, err
-			}
-			if n > 0 {
-				res.Violations = append(res.Violations, resource.Issue{
-					Code:    tenant.IssueCfIdentityExists,
-					Path:    "cfOrg",
-					Message: fmt.Sprintf("CF org %q on %q is already registered by another tenant", normDef.CfOrg, normDef.CfApiEndpoint),
-				})
-			}
-		}
-
-		// Step 3 (Create): Topology I4 & membership impact when creating with valid labels.
+		// Step 2 (Create): Topology I4 & membership impact when creating with valid labels.
+		// Uniqueness conflicts (409) are checked separately in CreateCpiTenant so
+		// res.Violations stays strictly 400-class admission issues (AIP-133 / K8s).
 		if !hasIssueCode(structuralIssues, tenant.IssueLabelsInvalid) && len(normDef.Labels) > 0 {
 			lp, err := s.previewLabelsForNewTenant(ctx, normDef.Name, normDef.Labels)
 			if err != nil {
@@ -522,6 +501,30 @@ func (s *Service) DeleteCpiTenant(ctx context.Context, name, user string) error 
 	}
 	if s.CAS != nil {
 		s.CAS.Invalidate(deletedID)
+	}
+	return nil
+}
+
+func (s *Service) checkTenantUnique(ctx context.Context, def tenant.Definition) error {
+	if def.Name != "" {
+		var n int64
+		if err := s.DB.WithContext(ctx).Model(&db.CpiTenant{}).Where("name = ?", def.Name).Count(&n).Error; err != nil {
+			return err
+		}
+		if n > 0 {
+			return fmt.Errorf("%w: %q", ErrTenantNameExists, def.Name)
+		}
+	}
+	if def.CfApiEndpoint != "" && def.CfOrg != "" {
+		var n int64
+		if err := s.DB.WithContext(ctx).Model(&db.CpiTenant{}).
+			Where("cf_api_endpoint = ? AND cf_org = ?", def.CfApiEndpoint, def.CfOrg).
+			Count(&n).Error; err != nil {
+			return err
+		}
+		if n > 0 {
+			return fmt.Errorf("%w: (%s, %s)", ErrTenantCfIdentityExists, def.CfApiEndpoint, def.CfOrg)
+		}
 	}
 	return nil
 }

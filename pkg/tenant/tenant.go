@@ -13,15 +13,15 @@ const (
 	Kind          = "CpiTenant"
 )
 
-// Structural, immutability, and uniqueness issue codes for CpiTenant admission.
+// Structural and immutability issue codes for CpiTenant admission (400-class).
+// Resource uniqueness conflicts (TENANT_NAME_EXISTS, CF_IDENTITY_EXISTS) are
+// returned directly as 409 Conflict errors rather than mixed into Violations.
 const (
 	IssueInvalidName         resource.IssueCode = "INVALID_NAME"
-	IssueNameExists          resource.IssueCode = "TENANT_NAME_EXISTS"
 	IssueNameImmutable       resource.IssueCode = "TENANT_NAME_IMMUTABLE"
 	IssueInvalidCfEndpoint   resource.IssueCode = "INVALID_CF_ENDPOINT"
 	IssueInvalidCfOrg        resource.IssueCode = "INVALID_CF_ORG"
 	IssueInvalidCfSpace      resource.IssueCode = "INVALID_CF_SPACE"
-	IssueCfIdentityExists    resource.IssueCode = "CF_IDENTITY_EXISTS"
 	IssueCfIdentityImmutable resource.IssueCode = "CF_IDENTITY_IMMUTABLE"
 	IssueLabelsInvalid       resource.IssueCode = "LABELS_INVALID"
 )

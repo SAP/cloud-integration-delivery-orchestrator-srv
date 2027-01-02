@@ -34,11 +34,7 @@ var (
 // TmsReasonReadFailed: Central TMS is loaded but reading nodes / routes failed.
 const TmsReasonReadFailed = "TMS_READ_FAILED"
 
-// errTopologyNameTaken is reported as a violation so that dry-run shows it.
-const (
-	errTopologyNameTaken     topology.IssueCode = "TOPOLOGY_NAME_EXISTS"
-	errTopologyNameImmutable topology.IssueCode = "TOPOLOGY_NAME_IMMUTABLE"
-)
+const errTopologyNameImmutable topology.IssueCode = "TOPOLOGY_NAME_IMMUTABLE"
 
 // DeliveryTopology is the sole canonical resource representation of a
 // DeliveryTopology (RFC 032 P7 Decision 2, Google AIP-157):
@@ -434,21 +430,24 @@ func (s *Service) CreateTopology(ctx context.Context, def topology.Definition, u
 		return TopologyWriteResult{}, err
 	}
 	p := s.previewTopology(env, def, nil)
-	if err := s.checkNameFree(ctx, &p, 0); err != nil {
-		return buildTopologyWriteResult(dryRun, p, nil), err
-	}
 	predicted := CurrentTopology{
 		Topology:          db.DeliveryTopology{Name: p.Name, CurrentRevision: p.Revision},
 		Revision:          db.DeliveryTopologyRevision{Revision: p.Revision, Definition: p.def, DefinitionHash: p.hash},
 		ReferencedByRules: []string{},
 	}
 	if dryRun {
+		if len(p.Violations) == 0 {
+			if err := s.checkNameFree(ctx, p.Name, 0); err != nil {
+				return buildTopologyWriteResult(true, p, nil), err
+			}
+		}
 		return buildTopologyWriteResult(true, p, &predicted), nil
 	}
 	if len(p.Violations) > 0 {
 		return buildTopologyWriteResult(false, p, &predicted), ErrTopologyInvalid
 	}
 
+	// Real create relies directly on PostgreSQL ux_delivery_topologies_name.
 	var saved CurrentTopology
 	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		row := db.DeliveryTopology{Name: p.Name, CurrentRevision: p.Revision, CreatedBy: user, UpdatedBy: user}
@@ -641,18 +640,20 @@ func (s *Service) previewTopology(env topology.Env, def topology.Definition, cur
 	return p
 }
 
-// checkNameFree reports a name already used by another active topology as a
-// violation, so that dry-run shows it. The unique index still guards
-// the write against concurrent creates and renames.
-func (s *Service) checkNameFree(ctx context.Context, p *TopologyPreview, exceptID uint) error {
+// checkNameFree returns ErrTopologyNameExists (409 Conflict) when another active
+// topology already uses name (AIP-133 / K8s: existence conflicts never enter
+// 400-class Violations). The partial unique index remains the final concurrent guard.
+func (s *Service) checkNameFree(ctx context.Context, name string, exceptID uint) error {
+	if name == "" {
+		return nil
+	}
 	var n int64
 	if err := s.DB.WithContext(ctx).Model(&db.DeliveryTopology{}).
-		Where("name = ? AND id <> ?", p.Name, exceptID).Count(&n).Error; err != nil {
+		Where("name = ? AND id <> ?", name, exceptID).Count(&n).Error; err != nil {
 		return err
 	}
 	if n > 0 {
-		p.Violations = append(p.Violations, topology.Issue{Code: errTopologyNameTaken, Path: "name",
-			Message: fmt.Sprintf("a topology named %q already exists", p.Name)})
+		return fmt.Errorf("%w: %q", ErrTopologyNameExists, name)
 	}
 	return nil
 }

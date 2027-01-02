@@ -195,9 +195,18 @@ func TestCreateTopology_Rejections(t *testing.T) {
 	}
 
 	f.create(p1TopoYAML)
-	p, err = f.svc.CreateTopology(ctx, yamlDef(t, p1TopoYAML), "alice", false)
-	if !errors.Is(err, ErrTopologyInvalid) || p.Violations[0].Code != errTopologyNameTaken {
-		t.Fatalf("want name taken, got %v %+v", err, p)
+	for _, dry := range []bool{true, false} {
+		if _, err = f.svc.CreateTopology(ctx, yamlDef(t, p1TopoYAML), "alice", dry); !errors.Is(err, ErrTopologyNameExists) {
+			t.Fatalf("dry=%v: want ErrTopologyNameExists (409), got %v", dry, err)
+		}
+	}
+	// 4-stage pipeline contract: when an existing name ALSO has 400 validation errors,
+	// Stage 2 (400 violations) takes precedence over Stage 3 (409) in both dryRun and apply.
+	if dryBad, err := f.svc.CreateTopology(ctx, yamlDef(t, bad), "alice", true); err != nil || len(dryBad.Violations) == 0 || dryBad.Violations[0].Code != topology.ErrTenantNotFound {
+		t.Fatalf("dryRun with both validation error and existing name must report 400 violations first: err=%v %+v", err, dryBad)
+	}
+	if _, err := f.svc.CreateTopology(ctx, yamlDef(t, bad), "alice", false); !errors.Is(err, ErrTopologyInvalid) {
+		t.Fatalf("apply with both validation error and existing name must return ErrTopologyInvalid (400) first: got %v", err)
 	}
 }
 

@@ -131,7 +131,7 @@ func TestP5_BootstrapAndTmsExtensionErrorCodes(t *testing.T) {
 		{"GetTmsExtensionRoutes 404", "GET", "/api/v1/cpiTenant/no-such/tmsExtension/routes", "", "TENANT_NOT_FOUND"},
 		{"GetDeliveryRequest 404 (R3-L2)", "GET", "/api/v1/deliveryRequest/99999", "", "DR_NOT_FOUND"},
 		{"GetDeliveryRule 404 (R3-L2)", "GET", "/api/v1/deliveryRule/no-such-rule", "", "RULE_NOT_FOUND"},
-		{"RuleCheck 404 (R3-L2)", "POST", "/api/v1/deliveryRequest/ruleCheck", `{"deliveryRequestID":99999,"ops":[]}`, "DR_NOT_FOUND"},
+		{"CheckDeliveryRequestRules 404 (R3-L2)", "POST", "/api/v1/deliveryRequest/ruleCheck", `{"deliveryRequestID":99999,"ops":[]}`, "DR_NOT_FOUND"},
 	} {
 		w := req(tc.method, tc.path, tc.body)
 		code, _ := decodeErrBody(t, w)

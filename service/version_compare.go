@@ -155,15 +155,16 @@ func (s *Service) resolveVersionCompareScope(ctx context.Context, rule *db.Deliv
 //  3. Atomic DB upsert: set status="running". If already running -> conflict.
 //  4. Launch background goroutine (context.Background()) to collect snapshots.
 //  5. Return immediately with trigger status.
-func (s *Service) TriggerVersionCompare(ruleID uint, triggeredBy string) (TriggerResult, error) {
+func (s *Service) TriggerVersionCompare(ctx context.Context, ruleName, triggeredBy string) (TriggerResult, error) {
 	// 1. Load rule and resolve topology scope
 	var rule db.DeliveryRule
-	if err := s.DB.First(&rule, ruleID).Error; err != nil {
+	if err := s.DB.WithContext(ctx).Where("name = ?", ruleName).First(&rule).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return TriggerResult{}, fmt.Errorf("%w: %d", ErrDeliveryRuleNotFound, ruleID)
+			return TriggerResult{}, fmt.Errorf("%w: %q", ErrDeliveryRuleNotFound, ruleName)
 		}
-		return TriggerResult{}, fmt.Errorf("failed to load delivery rule %d: %w", ruleID, err)
+		return TriggerResult{}, fmt.Errorf("failed to load delivery rule %q: %w", ruleName, err)
 	}
+	ruleID := rule.ID
 
 	scope, err := s.resolveVersionCompareScope(context.Background(), &rule)
 	if err != nil {
@@ -517,9 +518,13 @@ type VersionCompareArtifactTenantInfo struct {
 }
 
 // QueryVersionCompare returns the cached snapshot with real-time match computation and filtering.
-func (s *Service) QueryVersionCompare(ruleID uint, params VersionCompareQueryParams) (VersionCompareResponse, error) {
+func (s *Service) QueryVersionCompare(ctx context.Context, ruleName string, params VersionCompareQueryParams) (VersionCompareResponse, error) {
+	ruleID, err := s.resolveDeliveryRuleID(ctx, ruleName)
+	if err != nil {
+		return VersionCompareResponse{}, err
+	}
 	var snapshot db.VersionCompareSnapshot
-	if err := s.DB.Where(&db.VersionCompareSnapshot{DeliveryRuleID: ruleID}).First(&snapshot).Error; err != nil {
+	if err := s.DB.WithContext(ctx).Where(&db.VersionCompareSnapshot{DeliveryRuleID: ruleID}).First(&snapshot).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return VersionCompareResponse{Status: consts.SnapshotStatusNone}, nil
 		}
@@ -1019,7 +1024,11 @@ type CreateDRFromMismatchResponse struct {
 // PreviewDRFromMismatch analyzes a completed snapshot and returns categorized DT-mismatch artifacts.
 //
 // Classification priority (mutually exclusive): DRAFT > VersionPattern > Duplicate > Includable.
-func (s *Service) PreviewDRFromMismatch(ruleID uint) (PreviewDRResponse, error) {
+func (s *Service) PreviewDRFromMismatch(ctx context.Context, ruleName string) (PreviewDRResponse, error) {
+	ruleID, err := s.resolveDeliveryRuleID(ctx, ruleName)
+	if err != nil {
+		return PreviewDRResponse{}, err
+	}
 	// 1. Load delivery rule with associations
 	rule, err := s.GetDeliveryRuleWithAcc(ruleID)
 	if err != nil {
@@ -1145,7 +1154,11 @@ func (s *Service) PreviewDRFromMismatch(ruleID uint) (PreviewDRResponse, error) 
 //
 // It validates snapshot staleness, runs version downgrade checks (with tolerance),
 // and only creates the DR if at least one artifact passes all checks.
-func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req CreateDRFromMismatchRequest, user string) (CreateDRFromMismatchResponse, error) {
+func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleName string, req CreateDRFromMismatchRequest, user string) (CreateDRFromMismatchResponse, error) {
+	ruleID, err := s.resolveDeliveryRuleID(ctx, ruleName)
+	if err != nil {
+		return CreateDRFromMismatchResponse{}, err
+	}
 	// 1. Load delivery rule
 	rule, err := s.GetDeliveryRuleWithAcc(ruleID)
 	if err != nil {

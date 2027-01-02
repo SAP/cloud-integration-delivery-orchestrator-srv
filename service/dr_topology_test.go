@@ -261,7 +261,7 @@ stages:
 		t.Fatal("expected recreated tenant to have a new ID")
 	}
 
-	_, err := f.svc.CreateDRFromMismatch(context.Background(), rule.ID, CreateDRFromMismatchRequest{
+	_, err := f.svc.CreateDRFromMismatch(context.Background(), rule.Name, CreateDRFromMismatchRequest{
 		SnapshotID:          snap.ID,
 		SnapshotCompletedAt: completedAt,
 		ArtifactKeys:        []ArtifactKey{{ArtifactID: "art-1", PackageID: "pkg-1"}},

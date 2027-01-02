@@ -109,11 +109,15 @@ func TestCpiTenant_DeclarativeLifecycle(t *testing.T) {
 		t.Fatalf("unexpected created tenant: %+v", res)
 	}
 
-	// 5. Duplicate (cfApiEndpoint, cfOrg) with different space → 400 CF_IDENTITY_EXISTS
+	// 5. Duplicate name and duplicate (cfApiEndpoint, cfOrg) → 409 Conflict (P7 Decision 2 / P7-M1).
+	w = call(r, "POST", "/api/v1/cpiTenant", "application/yaml", noLabelsYAML, allScopes)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "TENANT_NAME_EXISTS") {
+		t.Fatalf("duplicate tenant name must return 409 TENANT_NAME_EXISTS: %d %s", w.Code, w.Body.String())
+	}
 	dupOrg := `{"schemaVersion":1,"kind":"CpiTenant","name":"t-dup-org","cfApiEndpoint":"https://api.cf.eu10.hana.ondemand.com","cfOrg":"33333333-3333-3333-3333-aaaaaaaaaaaa","cfSpace":"55555555-5555-5555-5555-cccccccccccc"}`
 	w = call(r, "POST", "/api/v1/cpiTenant", "application/json", dupOrg, allScopes)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "CF_IDENTITY_EXISTS") {
-		t.Fatalf("duplicate endpoint+org must fail: %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "CF_IDENTITY_EXISTS") {
+		t.Fatalf("duplicate endpoint+org must return 409 CF_IDENTITY_EXISTS: %d %s", w.Code, w.Body.String())
 	}
 
 	// 6. Standard PUT /cpiTenant/:name enforces immutable name & CF identity (400),

@@ -4,8 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"sort"
+
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 )
 
 // Hash returns the SHA-256 of the normalised definition. Two definitions that

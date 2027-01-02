@@ -110,5 +110,8 @@ func ValidateCfEndpoint(raw string) (string, error) {
 	u.Host = strings.ToLower(u.Host)
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawPath = ""
+	if u.Path != "" {
+		return "", fmt.Errorf("invalid cfApiEndpoint %q: path is not allowed", raw)
+	}
 	return u.String(), nil
 }

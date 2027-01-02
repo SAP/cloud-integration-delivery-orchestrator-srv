@@ -125,6 +125,11 @@ func TestTopologyAPI_CreateUpdateExport(t *testing.T) {
 	}
 	base := "/api/v1/deliveryTopology/h-topo"
 
+	// Duplicate POST returns 409 TOPOLOGY_NAME_EXISTS (P7 Decision 2 / P7-M1).
+	if w = call(r, "POST", "/api/v1/deliveryTopology", "application/yaml", handlerTopoYAML, allScopes); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "TOPOLOGY_NAME_EXISTS") {
+		t.Fatalf("duplicate POST must return 409 TOPOLOGY_NAME_EXISTS: %d %s", w.Code, w.Body.String())
+	}
+
 	if w = call(r, "PUT", base, "application/yaml", handlerTopoYAML, allScopes); w.Code != 400 {
 		t.Fatalf("missing baseRevision: %d", w.Code)
 	}
