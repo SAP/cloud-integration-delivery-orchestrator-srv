@@ -19,17 +19,17 @@ import (
 
 // drTestSetup creates tenants, rule, DR for DR operation tests.
 type drTestSetup struct {
-	tc             *testCleanup
-	source         db.CpiTenant
-	target         db.CpiTenant
-	rule           db.DeliveryRule
-	dr             db.DeliveryRequest
-	artifactTechID string
+	tc              *testCleanup
+	source          db.CpiTenant
+	target          db.CpiTenant
+	rule            db.DeliveryRule
+	dr              db.DeliveryRequest
+	artifactTechID  string
 	artifactVersion string
-	artifactName   string
-	artifactType   consts.ArtifactType
-	packageID      string
-	cpiFactory     IntegrationFactory // pre-configured mock: serves downgrade check
+	artifactName    string
+	artifactType    consts.ArtifactType
+	packageID       string
+	cpiFactory      func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) // pre-configured mock: serves downgrade check
 }
 
 func setupDRTest(t *testing.T) drTestSetup {
@@ -68,7 +68,7 @@ func setupDRTest(t *testing.T) drTestSetup {
 	// cpiFactory serves PIR lookup (GetPackageArtifactsByType) and downgrade check (GetDesignTimeArtifact).
 	// GetPackageArtifactsByType returns the artifact with the real tech ID so resolveTechID succeeds.
 	// GetDesignTimeArtifact returns the same version so the downgrade check passes.
-	cpiFactory := func(ctx context.Context, tenant string) (IntegrationService, error) {
+	cpiFactory := func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		return &mockCPIClientWithDesignTime{
 			mockCPIClient: mockCPIClient{
 				artifacts: map[string][]cpi.ArtifactCommonItem{
@@ -269,9 +269,18 @@ func setupApproveTest(t *testing.T, trNumber string) approveTestSetup {
 	testDB.Save(&rule)
 
 	dr := seedDeliveryRequest(t, tc, db.DeliveryRequest{
-		Name:            "Approve DR " + suffix,
-		DeliveryRuleID:  rule.ID,
-		SourceTenantID:  source.ID,
+		Name:           "Approve DR " + suffix,
+		DeliveryRuleID: rule.ID,
+		SourceTenantID: source.ID,
+		ResolvedTopology: &db.ResolvedTopology{
+			Version:       1,
+			Origin:        db.Origin{TopologyID: *rule.TopologyID, TopologyName: "appr-topo", Revision: 1},
+			TransportMode: db.TransportModeDirect,
+			Stages: []db.ResolvedStage{
+				{Name: "source", Role: db.RoleSource, Members: []db.ResolvedMember{{TenantID: source.ID, Tenant: source.Name}}},
+				{Name: "target", Role: db.RoleStage, Upstream: "source", Members: []db.ResolvedMember{{TenantID: target.ID, Tenant: target.Name}}},
+			},
+		},
 		AggregateStatus: lifecycle.AggWaitingApprove,
 		CreatedBy:       "creator-user",
 		UpdatedBy:       "creator-user",
@@ -349,7 +358,7 @@ func TestApprove_MissingTR(t *testing.T) {
 	tmsMock := &mockTMSClient{}
 	svc := newTestService(nil, testServiceOpts{tms: tmsMock})
 
-	_, err := svc.Approve(s.dr.ID, "approver-user")
+	_, err := svc.Approve(context.Background(), s.dr.ID, "approver-user", s.dr.ContentSeq)
 	if err == nil {
 		t.Fatal("Approve with missing TR should fail")
 	}
@@ -498,7 +507,7 @@ func TestApprove_AllTRPresent(t *testing.T) {
 
 	svc := newTestService(nil, testServiceOpts{tms: tmsMock})
 
-	dr, err := svc.Approve(s.dr.ID, "approver-user")
+	dr, err := svc.Approve(context.Background(), s.dr.ID, "approver-user", s.dr.ContentSeq)
 	if err != nil {
 		t.Fatalf("Approve with valid TR should succeed, got: %v", err)
 	}
@@ -513,123 +522,6 @@ func TestApprove_AllTRPresent(t *testing.T) {
 	}
 	if dbDR.ApprovedAt == nil {
 		t.Error("expected ApprovedAt to be set")
-	}
-}
-
-// =============================================================================
-// SourceAndRoute Tests
-// =============================================================================
-
-// TestSourceAndRoute covers source-tenant determination and the connectivity
-// check that rejects selections which do not form one connected transport chain.
-// Tenants are constructed in-memory (SourceAndRoute reads only their fields);
-// routes/nodes are served by a mock TMS client, so no DB seeding is required.
-func TestSourceAndRoute(t *testing.T) {
-	tenant := func(name string, node uint) db.CpiTenant {
-		return db.CpiTenant{Name: name, TmsSourceNodeID: node}
-	}
-	route := func(id, src, tgt uint) db.TransportRoute {
-		return db.TransportRoute{ID: id, SourceNodeID: src, TargetNodeID: tgt}
-	}
-	nodes := func(ids ...uint) []db.TransportNode {
-		out := make([]db.TransportNode, 0, len(ids))
-		for _, id := range ids {
-			out = append(out, db.TransportNode{ID: id})
-		}
-		return out
-	}
-
-	cases := []struct {
-		name       string
-		tenants    []db.CpiTenant
-		routes     []db.TransportRoute
-		nodes      []db.TransportNode
-		wantErr    bool
-		wantSource string // expected source tenant name (only checked when wantErr is false)
-		wantRoutes int    // expected number of included routes (only checked when wantErr is false)
-	}{
-		{
-			name:       "linear two-tenant chain",
-			tenants:    []db.CpiTenant{tenant("A", 1), tenant("B", 2)},
-			routes:     []db.TransportRoute{route(1, 1, 2)},
-			nodes:      nodes(1, 2),
-			wantSource: "A",
-			wantRoutes: 1,
-		},
-		{
-			name:       "fork one source to two targets",
-			tenants:    []db.CpiTenant{tenant("A", 1), tenant("B", 2), tenant("C", 3)},
-			routes:     []db.TransportRoute{route(1, 1, 2), route(2, 1, 3)},
-			nodes:      nodes(1, 2, 3),
-			wantSource: "A",
-			wantRoutes: 2,
-		},
-		{
-			name:       "multi-hop connected chain",
-			tenants:    []db.CpiTenant{tenant("A", 1), tenant("B", 2), tenant("C", 3)},
-			routes:     []db.TransportRoute{route(1, 1, 2), route(2, 2, 3)},
-			nodes:      nodes(1, 2, 3),
-			wantSource: "A",
-			wantRoutes: 2,
-		},
-		{
-			name:       "single tenant only source",
-			tenants:    []db.CpiTenant{tenant("A", 1)},
-			routes:     []db.TransportRoute{route(1, 1, 2)},
-			nodes:      nodes(1, 2),
-			wantSource: "A",
-			wantRoutes: 0,
-		},
-		{
-			name:    "gap skips an intermediate hop",
-			tenants: []db.CpiTenant{tenant("A", 1), tenant("C", 3)},
-			routes:  []db.TransportRoute{route(1, 1, 2), route(2, 2, 3)},
-			nodes:   nodes(1, 2, 3),
-			wantErr: true,
-		},
-		{
-			name:    "two disconnected chains",
-			tenants: []db.CpiTenant{tenant("A", 1), tenant("B", 2), tenant("C", 3), tenant("D", 4)},
-			routes:  []db.TransportRoute{route(1, 1, 2), route(2, 3, 4)},
-			nodes:   nodes(1, 2, 3, 4),
-			wantErr: true,
-		},
-		{
-			name:    "cycle has no source",
-			tenants: []db.CpiTenant{tenant("A", 1), tenant("B", 2)},
-			routes:  []db.TransportRoute{route(1, 1, 2), route(2, 2, 1)},
-			nodes:   nodes(1, 2),
-			wantErr: true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			svc := newTestService(nil, testServiceOpts{
-				tms: &mockTMSClient{nodes: tc.nodes, routes: tc.routes},
-			})
-
-			source, includedRoutes, _, err := svc.SourceAndRoute(context.Background(), tc.tenants)
-
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got source=%v routes=%d", source, len(includedRoutes))
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if source == nil {
-				t.Fatal("expected a source tenant, got nil")
-			}
-			if source.Name != tc.wantSource {
-				t.Errorf("source = %q, want %q", source.Name, tc.wantSource)
-			}
-			if len(includedRoutes) != tc.wantRoutes {
-				t.Errorf("included routes = %d, want %d", len(includedRoutes), tc.wantRoutes)
-			}
-		})
 	}
 }
 
@@ -655,7 +547,7 @@ func TestApprove_ConditionWrittenWhenNotifierFails(t *testing.T) {
 	failNotifier := &failingNotifier{err: fmt.Errorf("mail service destination 'SMTP_MAIL' not found")}
 	svc := newTestService(nil, testServiceOpts{tms: tmsMock, notifier: failNotifier})
 
-	dr, err := svc.Approve(s.dr.ID, "approver-user")
+	dr, err := svc.Approve(context.Background(), s.dr.ID, "approver-user", s.dr.ContentSeq)
 	if err != nil {
 		t.Fatalf("Approve should succeed even when notifier fails, got: %v", err)
 	}

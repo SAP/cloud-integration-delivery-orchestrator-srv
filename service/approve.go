@@ -4,9 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
-	"time"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/topology"
 )
 
 // handle delivery request approval logic
@@ -72,38 +77,77 @@ func (s *Service) RequestApproval(drID uint, currentUserID string, approvers []s
 	return nil
 }
 
-// approverID: from JWT claim, user_id/subject
-func (s *Service) Approve(drID uint, approverID string) (*db.DeliveryRequest, error) {
+func checkApproveVersion(dr *db.DeliveryRequest, expectedContentSeq int) error {
+	if err := checkDrMutable(dr); err != nil {
+		return err
+	}
+	if dr.ContentSeq != expectedContentSeq {
+		return ErrContentChanged
+	}
+	return nil
+}
+
+// Approve binds approval to expectedContentSeq, verifies the stored resolved
+// topology against the current environment without re-resolving membership
+// (RFC 032 03 §8.7, P2 Decision 6), validates TRs, and freezes the DR under a
+// row lock.
+// approverID: from JWT claim, user_id/subject.
+func (s *Service) Approve(ctx context.Context, drID uint, approverID string, expectedContentSeq int) (*db.DeliveryRequest, error) {
 	dr, err := s.QueryDrWithAssociations(drID)
 	if err != nil {
 		return nil, err
 	}
+	if err := checkApproveVersion(dr, expectedContentSeq); err != nil {
+		return nil, err
+	}
+	if dr.ResolvedTopology == nil {
+		return nil, fmt.Errorf("internal error: delivery request %d has no resolved topology", drID)
+	}
 	if len(dr.ArtifactTenantOperations) == 0 {
 		return nil, fmt.Errorf("cannot approve delivery request %d: no artifact operations found", drID)
 	}
-	if dr.AggregateStatus != lifecycle.AggWaitingApprove && dr.AggregateStatus != lifecycle.AggPending {
-		return nil, fmt.Errorf("cannot apprve delivery request %d: current status is %s", drID, dr.AggregateStatus)
-	}
-
 	if dr.CreatedBy == approverID && !dr.DeliveryRule.SkipApprove {
 		return nil, fmt.Errorf("cannot approve your own delivery request")
 	}
 
+	// Verify stored resolved topology members are still ready and reachable (R1–R3)
+	// without re-resolving selectors (RFC 032 P2 Decision 6).
+	env, err := s.TopologyEnv(ctx, dr.ResolvedTopology.TransportMode == db.TransportModeTMS)
+	if err != nil {
+		return nil, fmt.Errorf("failed to collect environment for approval verification: %w", err)
+	}
+	if issues := topology.Verify(dr.ResolvedTopology, env); len(issues) > 0 {
+		return nil, &ApprovalVerificationError{Issues: issues}
+	}
+
 	// Validate all ops have valid TRs before approving
-	if _, err := s.BatchTrExist(context.Background(), dr.ArtifactTenantOperations, &dr.SourceTenant); err != nil {
+	if _, err := s.BatchTrExist(ctx, dr.ArtifactTenantOperations, &dr.SourceTenant); err != nil {
 		return nil, err
 	}
 
 	now := time.Now()
-	// TR validation is done via BatchTrExist above, before setting approved status.
-	if err := s.DB.Model(&dr).Updates(db.DeliveryRequest{
-		AggregateStatus: lifecycle.AggAwaitingImport,
-		ApprovedBy:      approverID,
-		ApprovedAt:      &now,
-		UpdatedBy:       approverID,
-	}).Error; err != nil {
-		return nil, fmt.Errorf("failed to update delivery request status: %s", err.Error())
+	// Re-verify state + content_seq under row lock before freezing (P2 Decision 6).
+	if err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var locked db.DeliveryRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, drID).Error; err != nil {
+			return err
+		}
+		if err := checkApproveVersion(&locked, expectedContentSeq); err != nil {
+			return err
+		}
+		return tx.Model(&locked).Updates(db.DeliveryRequest{
+			AggregateStatus: lifecycle.AggAwaitingImport,
+			ApprovedBy:      approverID,
+			ApprovedAt:      &now,
+			UpdatedBy:       approverID,
+		}).Error
+	}); err != nil {
+		return nil, err
 	}
+	dr.AggregateStatus = lifecycle.AggAwaitingImport
+	dr.ApprovedBy = approverID
+	dr.ApprovedAt = &now
+	dr.UpdatedBy = approverID
 
 	// DB status committed — notify all subscribers on every exit path from here,
 	// even if subsequent steps (email lookup, condition insert) fail.

@@ -2,70 +2,80 @@ package handler
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tms"
 )
 
-// centralTmsContextResponse is the API response for GET /api/v1/centralTmsContext.
-// TmsApiEndpoint is derived at read-time from the provider Destination Service and
-// is never persisted in the database.
-type centralTmsContextResponse struct {
-	db.CentralTmsContext
-	TmsApiEndpoint string `json:"TmsApiEndpoint,omitempty"`
-}
-
-// GetCentralTmsContext returns the current CentralTmsContext configuration.
-// In v1 there is exactly one row; returns 404 if none exists yet.
-// The response includes TmsApiEndpoint, dynamically resolved from the provider
-// Destination Service using TmsApiDestinationName.
+// GetCentralTmsContext returns the current Central TMS configuration from the
+// TMS manager's cached snapshot. If the client has not loaded yet (cold start)
+// and the first load fails (e.g. BTP destination temporarily unavailable), the
+// config still EXISTS — report it from the DB row with Loaded=false rather than
+// a misleading 404 "not configured" that would send operators down the wrong
+// path (R3). A true 404 is only for when no config row exists at all.
 func (h *Handler) GetCentralTmsContext(ctx *gin.Context) {
-	var tmsCtx db.CentralTmsContext
-	if err := h.db.First(&tmsCtx).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			Fail(ctx, 404, "central TMS context not configured")
-		} else {
-			Fail(ctx, 500, err.Error())
-		}
+	info, err := h.svc.TMS.RuntimeInfo(ctx.Request.Context())
+	if err == nil {
+		OK(ctx, info)
 		return
 	}
 
-	resp := centralTmsContextResponse{CentralTmsContext: tmsCtx}
-	if tmsCtx.TmsApiDestinationName != "" {
-		if dest, err := h.destSvc.GetDestination(ctx.Request.Context(), tmsCtx.TmsApiDestinationName); err == nil && dest != nil {
-			resp.TmsApiEndpoint = dest.URL
+	// RuntimeInfo failed — distinguish "never configured" from "configured but
+	// not loaded yet" by consulting the persisted config.
+	var cfg db.CentralTmsContext
+	if dbErr := h.db.First(&cfg).Error; dbErr != nil {
+		if errors.Is(dbErr, gorm.ErrRecordNotFound) {
+			Fail(ctx, 404, "central TMS context not configured")
+		} else {
+			Fail(ctx, 500, dbErr.Error())
 		}
+		return
 	}
-	OK(ctx, resp)
+	OK(ctx, tms.RuntimeInfo{
+		Loaded:          false,
+		DestinationName: cfg.TmsApiDestinationName,
+		LastValidatedAt: cfg.LastValidatedAt,
+	})
 }
 
-// UpsertCentralTmsContext creates or fully replaces the CentralTmsContext.
-// v1 supports a single record; subsequent PUT calls overwrite it in place.
+// upsertCentralTmsResponse extends the saved record with the count of tenants
+// whose TMS extension was invalidated by Rule 4.
+type upsertCentralTmsResponse struct {
+	db.CentralTmsContext
+	AffectedTenants int64 `json:"affectedTenants"`
+}
+
+// UpsertCentralTmsContext creates or re-applies the Central TMS configuration.
+// The request carries only the destination name; every save is a full
+// reconfigure that re-reads/validates the destination and runs Rule 4 (reset
+// affected tenants), even when the name is unchanged. A concurrent reconfigure
+// yields 409 TMS_CONFIG_CHANGED; a bootstrapping tenant yields 409.
 func (h *Handler) UpsertCentralTmsContext(ctx *gin.Context) {
-	var input db.CentralTmsContext
-	if err := ctx.ShouldBindJSON(&input); err != nil {
+	var req struct {
+		TmsApiDestinationName string `json:"TmsApiDestinationName"`
+	}
+	if err := ctx.ShouldBindJSON(&req); err != nil {
 		Fail(ctx, 400, err.Error())
 		return
 	}
-
-	// Attempt to load an existing record so we can preserve its ID.
-	var existing db.CentralTmsContext
-	err := h.db.First(&existing).Error
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		Fail(ctx, 500, err.Error())
+	destName := strings.TrimSpace(req.TmsApiDestinationName)
+	if destName == "" {
+		Fail(ctx, 400, "TmsApiDestinationName is required")
 		return
 	}
 
-	// If a record already exists, carry its ID so Save does UPDATE instead of INSERT.
-	if existing.ID != 0 {
-		input.ID = existing.ID
-	}
-
-	if err := h.db.Save(&input).Error; err != nil {
-		Fail(ctx, 500, err.Error())
+	result, err := h.svc.UpsertCentralTmsContext(ctx.Request.Context(), destName)
+	if err != nil {
+		FailErr(ctx, err)
 		return
 	}
-	OK(ctx, input)
+
+	OK(ctx, upsertCentralTmsResponse{
+		CentralTmsContext: result.Context,
+		AffectedTenants:   result.AffectedTenants,
+	})
 }

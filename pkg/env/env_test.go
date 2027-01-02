@@ -39,12 +39,9 @@ func TestXsuaaByPlan(t *testing.T) {
 		},
 	}
 
-	oauth := OAuthUaaCredential()
-	assert.Equal(t, "oauth-client", oauth.Clientid)
-	assert.Equal(t, "oauth-secret", oauth.Clientsecret)
-
 	api := ApiUaaCredential()
 	assert.Equal(t, "api-client", api.Clientid)
+	assert.Equal(t, "api-secret", api.Clientsecret)
 }
 
 func TestXsuaaByPlan_PanicOnMissingPlan(t *testing.T) {
@@ -53,7 +50,7 @@ func TestXsuaaByPlan_PanicOnMissingPlan(t *testing.T) {
 			"xsuaa": []cfenv.Service{
 				{
 					Label: "xsuaa",
-					Plan:  "apiaccess",
+					Plan:  "application",
 					Credentials: map[string]interface{}{
 						"clientid": "x", "clientsecret": "x", "url": "x", "apiurl": "x",
 					},
@@ -61,7 +58,7 @@ func TestXsuaaByPlan_PanicOnMissingPlan(t *testing.T) {
 			},
 		},
 	}
-	require.Panics(t, func() { OAuthUaaCredential() })
+	require.Panics(t, func() { ApiUaaCredential() })
 }
 
 func TestAnsCredential(t *testing.T) {

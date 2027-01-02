@@ -31,7 +31,7 @@ func setupTRTest(t *testing.T) trTestSetup {
 
 	tenant := seedTenant(t, tc, "tr-src-"+suffix)
 	tenant.LifecycleState = lifecycle.TenantReady
-	tenant.TmsNodeRegistrationStatus = lifecycle.PrereqReady
+	tenant.TmsExtensionState = lifecycle.TmsBootstrapped
 	tenant.TmsSourceNodeID = tenant.ID + 1000
 	tenant.TmsSourceNodeName = "source-node-" + suffix
 	if err := testDB.Save(&tenant).Error; err != nil {
@@ -115,7 +115,7 @@ func TestGenerateTransportRequest_AllSucceed(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	if fatalErr != nil {
@@ -142,6 +142,14 @@ func TestGenerateTransportRequest_AllSucceed(t *testing.T) {
 	}
 	if updated.TransportRequestNumber != "TR-0001" {
 		t.Errorf("DB TransportRequestNumber=%q, want TR-0001", updated.TransportRequestNumber)
+	}
+	// System-derived TR write-back and CAS cache fields must NOT increment content_seq (P2 Decision 6).
+	var drAfter db.DeliveryRequest
+	if err := testDB.First(&drAfter, s.dr.ID).Error; err != nil {
+		t.Fatalf("reload dr: %v", err)
+	}
+	if drAfter.ContentSeq != s.dr.ContentSeq {
+		t.Errorf("ContentSeq changed on auto TR write-back: got %d, want %d", drAfter.ContentSeq, s.dr.ContentSeq)
 	}
 }
 
@@ -191,7 +199,7 @@ func TestGenerateTransportRequest_AllSucceed_MultipleOps(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op1.ID, op2.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op1.ID, op2.ID},
 	)
 
 	if fatalErr != nil {
@@ -244,7 +252,7 @@ func TestGenerateTransportRequest_AllFail_ArtifactNotInCatalog(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	if fatalErr == nil {
@@ -336,7 +344,7 @@ func TestGenerateTransportRequest_PartialSuccess(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{opOK.ID, opFail.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{opOK.ID, opFail.ID},
 	)
 
 	if fatalErr != nil {
@@ -378,20 +386,20 @@ func TestGenerateTransportRequest_TenantNotReady(t *testing.T) {
 
 	svc := newTestService(nil)
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), tenant.ID, dr.ID, []uint{1},
+		context.Background(), tenant.Name, dr.ID, []uint{1},
 	)
 	if fatalErr == nil {
 		t.Fatal("expected fatal error for not-ready tenant, got nil")
 	}
 }
 
-func TestGenerateTransportRequest_TmsNodeNotReady(t *testing.T) {
+func TestGenerateTransportRequest_TmsExtensionNotReady(t *testing.T) {
 	suffix := t.Name()
 	tc := newTestCleanup(t)
 
 	tenant := seedTenant(t, tc, "tr-tmsnotready-"+suffix)
 	tenant.LifecycleState = lifecycle.TenantReady
-	// TmsNodeRegistrationStatus left at zero value (not ready).
+	// TmsExtensionState left at default (not_started) — TR generation should be rejected.
 	if err := testDB.Save(&tenant).Error; err != nil {
 		t.Fatalf("save tenant: %v", err)
 	}
@@ -405,7 +413,7 @@ func TestGenerateTransportRequest_TmsNodeNotReady(t *testing.T) {
 
 	svc := newTestService(nil)
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), tenant.ID, dr.ID, []uint{1},
+		context.Background(), tenant.Name, dr.ID, []uint{1},
 	)
 	if fatalErr == nil {
 		t.Fatal("expected fatal error when TMS node not ready, got nil")
@@ -418,7 +426,7 @@ func TestGenerateTransportRequest_MissingTmsSourceNodeInfo(t *testing.T) {
 
 	tenant := seedTenant(t, tc, "tr-missingnode-"+suffix)
 	tenant.LifecycleState = lifecycle.TenantReady
-	tenant.TmsNodeRegistrationStatus = lifecycle.PrereqReady
+	tenant.TmsExtensionState = lifecycle.TmsBootstrapped
 	if err := testDB.Save(&tenant).Error; err != nil {
 		t.Fatalf("save tenant: %v", err)
 	}
@@ -440,7 +448,7 @@ func TestGenerateTransportRequest_MissingTmsSourceNodeInfo(t *testing.T) {
 
 	svc := newTestService(nil)
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), tenant.ID, dr.ID, []uint{op.ID},
+		context.Background(), tenant.Name, dr.ID, []uint{op.ID},
 	)
 	if fatalErr == nil {
 		t.Fatal("expected fatal error when TMS source node info is missing, got nil")
@@ -452,7 +460,7 @@ func TestGenerateTransportRequest_NoMatchingOps(t *testing.T) {
 	svc := newTestService(nil) // CAS is never reached; gate fails at step 3
 
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID,
+		context.Background(), s.tenant.Name, s.dr.ID,
 		[]uint{99999}, // non-existent op ID
 	)
 	if fatalErr == nil {
@@ -486,7 +494,7 @@ func TestExportOneTR_PollFailed(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	if fatalErr != nil {
@@ -531,7 +539,7 @@ func TestExportOneTR_ContextCancellation(t *testing.T) {
 	cancel() // cancel immediately before the call
 
 	_, failed, fatalErr := svc.GenerateTransportRequest(
-		ctx, s.tenant.ID, s.dr.ID, []uint{op.ID},
+		ctx, s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	// acquireTenantForTR may itself fail on cancelled ctx (fatal), or the poll
@@ -571,7 +579,7 @@ func TestExportOneTR_MissingTransportRequestID(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	if fatalErr != nil {
@@ -608,7 +616,7 @@ func TestGenerateTransportRequest_CatalogError(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	_, _, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 	if fatalErr == nil {
 		t.Fatal("expected fatal error on catalog failure, got nil")
@@ -640,7 +648,7 @@ func TestGenerateTransportRequest_PanicRecovery(t *testing.T) {
 	svc := newTestService(nil, testServiceOpts{cas: casMock})
 
 	succeeded, failed, fatalErr := svc.GenerateTransportRequest(
-		context.Background(), s.tenant.ID, s.dr.ID, []uint{op.ID},
+		context.Background(), s.tenant.Name, s.dr.ID, []uint{op.ID},
 	)
 
 	// Must not deadlock — function returns normally.

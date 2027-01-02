@@ -49,8 +49,6 @@ const (
 // acquireTenantForTR atomically validates that the tenant is ready for TR
 // generation using SELECT FOR UPDATE, preventing concurrent state transitions
 // from racing past the readiness gate.
-// Note: SQLite (used in tests) silently ignores FOR UPDATE; the lock guarantee
-// is production-only (PostgreSQL).
 func (s *Service) acquireTenantForTR(ctx context.Context, tenantID uint) (db.CpiTenant, error) {
 	var tenant db.CpiTenant
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -58,14 +56,12 @@ func (s *Service) acquireTenantForTR(ctx context.Context, tenantID uint) (db.Cpi
 			First(&tenant, tenantID).Error; err != nil {
 			return fmt.Errorf("load tenant %d: %w", tenantID, err)
 		}
-		if tenant.LifecycleState != lifecycle.TenantReady {
-			return fmt.Errorf("tenant %d lifecycleState=%q, must be ready", tenantID, tenant.LifecycleState)
+		if !tenant.IsTmsReady() {
+			return fmt.Errorf("tenant %d TmsExtensionState=%q, must be bootstrapped: TMS_EXTENSION_NOT_READY",
+				tenantID, tenant.TmsExtensionState)
 		}
-		if tenant.TmsNodeRegistrationStatus != lifecycle.PrereqReady {
-			return fmt.Errorf("tenant %d tmsNodeRegistrationStatus=%q, must be ready", tenantID, tenant.TmsNodeRegistrationStatus)
-		}
-		if tenant.TmsSourceNodeName == "" || tenant.TmsSourceNodeID == 0 {
-			return fmt.Errorf("tenant %d has no TmsSourceNodeName or TmsSourceNodeID", tenantID)
+		if tenant.TmsSourceNodeName == "" {
+			return fmt.Errorf("tenant %d has no TmsSourceNodeName", tenantID)
 		}
 		return nil
 	})
@@ -81,7 +77,7 @@ func (s *Service) acquireTenantForTR(ctx context.Context, tenantID uint) (db.Cpi
 // packages, fills in the 5 cache fields (3 on op, 2 on artifact), and persists them.
 // On return, every op in the slice is guaranteed to have CasArtifactGUID set (or an
 // error is returned).
-func (s *Service) ensureCasGUIDs(ctx context.Context, casClient CasService, ops []db.ArtifactTenantOperation) error {
+func (s *Service) ensureCasGUIDs(ctx context.Context, casClient cas.CasService, ops []db.ArtifactTenantOperation) error {
 	// Fast path: all GUIDs already cached.
 	allCached := true
 	for i := range ops {
@@ -154,7 +150,7 @@ func (s *Service) ensureCasGUIDs(ctx context.Context, casClient CasService, ops 
 		ops[i].CasArtifactGUID = e.comp.ID
 		ops[i].CasPackageResourceID = e.pkg.ResourceID
 		ops[i].CasArtifactExportable = e.comp.Exportable
-		
+
 		ops[i].PackageName = e.pkg.Name
 		ops[i].PackageVersion = e.pkg.Version
 
@@ -179,7 +175,11 @@ func (s *Service) ensureCasGUIDs(ctx context.Context, casClient CasService, ops 
 // fatalErr is non-nil when a pre-op step fails and no TR was attempted.
 // succeeded and failed are per-op results; callers must inspect both —
 // succeeded TRs are already persisted and must not be re-created.
-func (s *Service) GenerateTransportRequest(ctx context.Context, tenantID, deliveryRequestID uint, artifactOperationIDs []uint) (map[uint]*TransportRequest, map[uint]error, error) {
+func (s *Service) GenerateTransportRequest(ctx context.Context, tenantName string, deliveryRequestID uint, artifactOperationIDs []uint) (map[uint]*TransportRequest, map[uint]error, error) {
+	tenantID, err := s.resolveTenantID(ctx, tenantName)
+	if err != nil {
+		return nil, nil, err
+	}
 	ctx, span := cpiotel.Tracer().Start(ctx, "GenerateTransportRequest",
 		oteltrace.WithAttributes(cpiotel.GenerateTRSpanAttrs(deliveryRequestID, tenantID, "", len(artifactOperationIDs))...))
 	defer span.End()
@@ -187,7 +187,7 @@ func (s *Service) GenerateTransportRequest(ctx context.Context, tenantID, delive
 	// ── 0. Set all target ops to TR_GENERATING unconditionally.
 	//    Covers both the InsertOps path (NOT_REQUESTED) and the manual retry path (TR_FAILED).
 	if dbErr := s.DB.WithContext(ctx).Model(&db.ArtifactTenantOperation{}).
-		Where("id IN ?", artifactOperationIDs).
+		Where("id IN ? AND delivery_request_id = ?", artifactOperationIDs, deliveryRequestID).
 		Updates(map[string]any{
 			"request_state": lifecycle.RequestTrGenerating,
 			"tr_error":      "",
@@ -204,7 +204,7 @@ func (s *Service) GenerateTransportRequest(ctx context.Context, tenantID, delive
 			Message:           fmt.Sprintf("TR generation failed: %s", err.Error()),
 		}})
 		if dbErr := s.DB.WithContext(ctx).Model(&db.ArtifactTenantOperation{}).
-			Where("id IN ?", artifactOperationIDs).
+			Where("id IN ? AND delivery_request_id = ?", artifactOperationIDs, deliveryRequestID).
 			Updates(map[string]any{
 				"request_state": lifecycle.RequestTrFailed,
 				"tr_error":      err.Error(),
@@ -244,7 +244,7 @@ func (s *Service) GenerateTransportRequest(ctx context.Context, tenantID, delive
 	}
 
 	// ── 4. Build per-tenant CasClient ────────────────────────────────────────
-	casClient, err := s.CAS(ctx, tenantID)
+	casClient, err := s.CAS.Get(ctx, tenantID)
 	if err != nil {
 		return fatalf(fmt.Errorf("GenerateTransportRequest: build CAS client: %w", err))
 	}
@@ -341,7 +341,7 @@ func (s *Service) GenerateTransportRequest(ctx context.Context, tenantID, delive
 // Precondition: op.CasArtifactGUID must be non-empty (ensureCasGUIDs guarantees this).
 func (s *Service) exportOneTR(
 	ctx context.Context,
-	casClient CasService,
+	casClient cas.CasService,
 	tenant *db.CpiTenant,
 	dr *db.DeliveryRequest,
 	op db.ArtifactTenantOperation,

@@ -1,0 +1,82 @@
+// Package topology implements the delivery topology model of RFC 032:
+// YAML/JSON codec, structural validation, environment resolution (member
+// resolution and ResolvedTopology generation), approval verification and diff.
+//
+// The model itself is db.TopologyDefinition. Everything in this package is a
+// pure function: no database, no network. Callers collect an environment
+// snapshot (Env) and pass it in.
+package topology
+
+import "github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+
+const (
+	SchemaVersion           = 1
+	KindTopology            = "DeliveryTopology"
+	ResolvedTopologyVersion = 1
+)
+
+// Aliases of the db model, not separate types.
+type (
+	Definition = db.TopologyDefinition
+	Stage      = db.TopologyStage
+)
+
+// Document is the YAML / API form: the db model plus the YAML header fields (D27).
+type Document struct {
+	SchemaVersion         int    `json:"schemaVersion" yaml:"schemaVersion"`
+	Kind                  string `json:"kind" yaml:"kind"`
+	db.TopologyDefinition `yaml:",inline"`
+}
+
+// NewDocument wraps a definition with the YAML header.
+func NewDocument(def Definition) Document {
+	return Document{SchemaVersion: SchemaVersion, Kind: KindTopology, TopologyDefinition: def}
+}
+
+// IssueCode and Issue live in db so DeliveryRequest can store ResolvedTopology
+// without an import cycle (P2 Decision 2).
+type (
+	IssueCode = db.IssueCode
+	Issue     = db.Issue
+)
+
+// Structural error codes.
+const (
+	ErrNameRequired       IssueCode = "NAME_REQUIRED"
+	ErrNameInvalid        IssueCode = "NAME_INVALID"
+	ErrLabelsInvalid      IssueCode = "LABELS_INVALID"
+	ErrTransportMode      IssueCode = "TRANSPORT_MODE"
+	ErrNoStages           IssueCode = "NO_STAGES"
+	ErrStageNameRequired  IssueCode = "STAGE_NAME_REQUIRED"
+	ErrStageNameDuplicate IssueCode = "STAGE_NAME_DUPLICATE"
+	ErrSourceCount        IssueCode = "SOURCE_COUNT"       // I2
+	ErrSourceMembers      IssueCode = "SOURCE_MEMBERS"     // I2
+	ErrSourceGate         IssueCode = "SOURCE_GATE"        // I2
+	ErrUpstreamNotFound   IssueCode = "UPSTREAM_NOT_FOUND" // I1
+	ErrUpstreamCycle      IssueCode = "UPSTREAM_CYCLE"     // I1 / I3
+	ErrMembersEmpty       IssueCode = "MEMBERS_EMPTY"
+	ErrSelectorEmpty      IssueCode = "SELECTOR_EMPTY"
+	ErrSelectorInvalid    IssueCode = "SELECTOR_INVALID"
+	ErrTenantNotFound     IssueCode = "TENANT_NOT_FOUND"
+	ErrTenantInExclude    IssueCode = "TENANT_IN_EXCLUDE"
+	ErrThresholdInvalid   IssueCode = "THRESHOLD_INVALID"
+	ErrNInvalid           IssueCode = "N_INVALID"
+	ErrTenantInManyStages IssueCode = "TENANT_IN_MULTIPLE_STAGES" // I4 (02 §2.2)
+)
+
+// Warning codes.
+const (
+	WarnExitOnTerminal  IssueCode = "EXIT_ON_TERMINAL"
+	WarnSelectorNoMatch IssueCode = "SELECTOR_NO_MATCH"
+	WarnW1              IssueCode = "W1" // 03 §6.1
+	WarnW2              IssueCode = "W2"
+	WarnW3              IssueCode = "W3"
+)
+
+// Rejection codes: conditions under which DR creation would be rejected (03 §8.4).
+const (
+	RejectSourceUnavailable IssueCode = "SOURCE_UNAVAILABLE"
+	RejectTmsUnreadable     IssueCode = "TMS_UNREADABLE" // R3 at DR creation (03 §8.4)
+	RejectStageEmpty        IssueCode = "STAGE_EMPTY"
+	RejectStageBelowN       IssueCode = "STAGE_BELOW_N"
+)

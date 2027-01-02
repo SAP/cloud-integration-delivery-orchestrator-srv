@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -70,8 +71,7 @@ func TestMiddleware_SessionCookie(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: store.CookieName(), Value: cookie})
 	c.Request = req
 
-	called := false
-	mw := Middleware(store, logger)
+	mw := Middleware(store, nil, logger)
 	mw(c)
 
 	// Middleware should not abort.
@@ -96,8 +96,30 @@ func TestMiddleware_SessionCookie(t *testing.T) {
 
 	_, exists = c.Get("uaa_claim")
 	require.True(t, exists, "uaa_claim should be set")
+}
 
-	_ = called
+func TestMiddleware_ExpiredSessionToken(t *testing.T) {
+	store := newTestStore()
+	logger := noopLogger()
+
+	token := fakeJWT(map[string]any{"user_name": "alice"})
+	cookie := store.Create(&SessionData{
+		AccessToken: token,
+		TokenExpiry: time.Now().Add(-1 * time.Minute),
+	})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	req.AddCookie(&http.Cookie{Name: store.CookieName(), Value: cookie})
+	c.Request = req
+
+	Middleware(store, nil, logger)(c)
+
+	assert.True(t, c.IsAborted())
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	_, stillExists := store.Get(cookie)
+	assert.False(t, stillExists, "expired session should be evicted")
 }
 
 func TestMiddleware_NoAuth(t *testing.T) {
@@ -108,7 +130,7 @@ func TestMiddleware_NoAuth(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
 
-	mw := Middleware(store, logger)
+	mw := Middleware(store, nil, logger)
 	mw(c)
 
 	assert.True(t, c.IsAborted(), "middleware should abort when no auth provided")
@@ -130,11 +152,167 @@ func TestMiddleware_InvalidSessionCookie(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: store.CookieName(), Value: "invalid.cookie.value"})
 	c.Request = req
 
-	mw := Middleware(store, logger)
+	mw := Middleware(store, nil, logger)
 	mw(c)
 
 	assert.True(t, c.IsAborted())
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
+}
+
+func TestMiddleware_BearerNilValidatorFailsClosed(t *testing.T) {
+	store := newTestStore()
+	logger := noopLogger()
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	req.Header.Set("Authorization", "Bearer some.jwt.token")
+	c.Request = req
+
+	Middleware(store, nil, logger)(c)
+
+	assert.True(t, c.IsAborted())
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, "invalid token", body["message"])
+}
+
+func TestMiddleware_BearerValidAndCaseInsensitivePrefix(t *testing.T) {
+	fx := newTestFixture(t)
+	store := newTestStore()
+	logger := noopLogger()
+
+	tok := fx.mintValidToken(t, nil)
+
+	for _, prefix := range []string{"Bearer ", "bearer ", "BEARER "} {
+		router := gin.New()
+		var gotUser string
+		var gotToken string
+		router.GET("/api/v1/test", Middleware(store, fx.validator, logger), func(c *gin.Context) {
+			u, _ := c.Get("user_name")
+			gotUser, _ = u.(string)
+			raw, _ := c.Get("access_token")
+			gotToken, _ = raw.(string)
+			c.Status(http.StatusOK)
+		})
+
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+		req.Header.Set("Authorization", prefix+tok)
+		router.ServeHTTP(w, req)
+
+		assert.Equal(t, http.StatusOK, w.Code, "prefix %q should succeed", prefix)
+		assert.Equal(t, "alice", gotUser)
+		assert.Equal(t, tok, gotToken)
+	}
+}
+
+func TestMiddleware_BearerExpiredReturns401(t *testing.T) {
+	fx := newTestFixture(t)
+	store := newTestStore()
+	logger := noopLogger()
+
+	tok := fx.mintValidToken(t, func(c *UaaClaims) {
+		c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-5 * time.Minute))
+	})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	c.Request = req
+
+	Middleware(store, fx.validator, logger)(c)
+
+	assert.True(t, c.IsAborted())
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, "token has expired", body["message"])
+}
+
+func TestMiddleware_BearerForgedAttackerJKUReturns401WithoutLeakingDetails(t *testing.T) {
+	fx := newTestFixture(t)
+	store := newTestStore()
+	logger := noopLogger()
+
+	attackerKey, attackerSrv, attackerHits := newAttackerServer(t, "evil-kid")
+	forged := signRS256(t, attackerKey, map[string]any{
+		"alg": "RS256",
+		"kid": "evil-kid",
+		"jku": attackerSrv.URL + "/jwks.json",
+	}, fx.validClaims())
+
+	router := gin.New()
+	router.DELETE("/api/v1/deliveryRequest/:id",
+		Middleware(store, fx.validator, logger),
+		RequireScope(testXSAppName)("DeliveryRequest.Write"),
+		func(c *gin.Context) { c.Status(http.StatusNoContent) },
+	)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/deliveryRequest/42", nil)
+	req.Header.Set("Authorization", "Bearer "+forged)
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Equal(t, int32(0), attackerHits.Load(), "middleware must NEVER fetch attacker JWKS")
+
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	assert.Equal(t, "invalid token", body["message"], "must not leak internal validation error details")
+}
+
+// ---------------------------------------------------------------------------
+// RequireScope tests
+// ---------------------------------------------------------------------------
+
+func TestRequireScope_ExactXSAppNamePrefix(t *testing.T) {
+	mw := RequireScope("delivery-orchestrator!t12345")("CpiTenant.Manage")
+
+	t.Run("allows exact matching app scope", func(t *testing.T) {
+		router := gin.New()
+		router.GET("/protected", func(c *gin.Context) {
+			c.Set("uaa_claim", UaaClaims{
+				UserName: "admin",
+				Scope:    []string{"delivery-orchestrator!t12345.CpiTenant.Manage"},
+			})
+		}, mw, func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/protected", nil))
+		assert.Equal(t, http.StatusOK, w.Code)
+	})
+
+	t.Run("rejects same-suffix scope belonging to another application", func(t *testing.T) {
+		router := gin.New()
+		router.GET("/protected", func(c *gin.Context) {
+			c.Set("uaa_claim", UaaClaims{
+				UserName: "other-app-admin",
+				Scope: []string{
+					"delivery-orchestrator!t12345.CpiTenant.Read",
+					"other-app!t12345.CpiTenant.Manage",
+				},
+			})
+		}, mw, func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/protected", nil))
+		assert.Equal(t, http.StatusForbidden, w.Code)
+	})
+
+	t.Run("rejects when xsAppName prefix is empty", func(t *testing.T) {
+		emptyMw := RequireScope("")("CpiTenant.Manage")
+		router := gin.New()
+		router.GET("/protected", func(c *gin.Context) {
+			c.Set("uaa_claim", UaaClaims{Scope: []string{".CpiTenant.Manage"}})
+		}, emptyMw, func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/protected", nil))
+		assert.Equal(t, http.StatusForbidden, w.Code)
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +394,30 @@ func TestSessionMiddleware_InvalidCookie(t *testing.T) {
 
 	assert.True(t, c.IsAborted())
 	assert.Equal(t, http.StatusFound, w.Code)
+}
+
+func TestSessionMiddleware_ExpiredTokenRedirectsToLogin(t *testing.T) {
+	store := newTestStore()
+	logger := noopLogger()
+
+	cookie := store.Create(&SessionData{
+		AccessToken: fakeJWT(map[string]any{"user_name": "bob"}),
+		TokenExpiry: time.Now().Add(-1 * time.Minute),
+	})
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+	req.AddCookie(&http.Cookie{Name: store.CookieName(), Value: cookie})
+	c.Request = req
+
+	SessionMiddleware(store, "/auth/login", logger)(c)
+
+	assert.True(t, c.IsAborted())
+	assert.Equal(t, http.StatusFound, w.Code)
+	assert.Contains(t, w.Header().Get("Location"), "/auth/login")
+	_, stillExists := store.Get(cookie)
+	assert.False(t, stillExists)
 }
 
 // ---------------------------------------------------------------------------

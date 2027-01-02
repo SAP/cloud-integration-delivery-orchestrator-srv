@@ -8,6 +8,7 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tms"
 
 	"gorm.io/gorm"
@@ -249,7 +250,7 @@ func TestCompileVersionPattern(t *testing.T) {
 
 func TestDeliveryRuleCheck_RejectsPatternMismatchWithoutCallingCPI(t *testing.T) {
 	callCount := 0
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		callCount++
 		return &mockCPIClientWithDesignTime{}, nil
 	})
@@ -262,7 +263,7 @@ func TestDeliveryRuleCheck_RejectsPatternMismatchWithoutCallingCPI(t *testing.T)
 	}, &db.DeliveryRule{
 		Name:           "rule-1",
 		VersionPattern: "1.*",
-	})
+	}, nil)
 
 	if err == nil || !strings.Contains(err.Error(), "not match pattern") {
 		t.Fatalf("expected version pattern mismatch, got %v", err)
@@ -272,9 +273,9 @@ func TestDeliveryRuleCheck_RejectsPatternMismatchWithoutCallingCPI(t *testing.T)
 	}
 }
 
-func TestDeliveryRuleCheck_SkipsCurrentTenantInIncludedTenants(t *testing.T) {
+func TestDeliveryRuleCheck_SkipsCurrentTenantInTargets(t *testing.T) {
 	callCount := 0
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		callCount++
 		return nil, errors.New("should not be called")
 	})
@@ -288,10 +289,7 @@ func TestDeliveryRuleCheck_SkipsCurrentTenantInIncludedTenants(t *testing.T) {
 	}, &db.DeliveryRule{
 		Name:           "rule-1",
 		VersionPattern: "1.*",
-		IncludedTenants: []db.CpiTenant{
-			sourceTenant,
-		},
-	})
+	}, []db.CpiTenant{sourceTenant})
 
 	if err != nil {
 		t.Fatalf("expected current tenant to be skipped, got %v", err)
@@ -308,7 +306,7 @@ func TestDeliveryRuleCheck_RejectsDowngradeInTargetTenant(t *testing.T) {
 		PirApiDestinationName: "pir-target",
 	}
 
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		return &mockCPIClientWithDesignTime{
 			artifactVersions: map[string]string{
 				"artifact-1": "1.2.0",
@@ -324,10 +322,7 @@ func TestDeliveryRuleCheck_RejectsDowngradeInTargetTenant(t *testing.T) {
 	}, &db.DeliveryRule{
 		Name:           "rule-1",
 		VersionPattern: "1.*",
-		IncludedTenants: []db.CpiTenant{
-			target,
-		},
-	})
+	}, []db.CpiTenant{target})
 
 	if err == nil || !strings.Contains(err.Error(), "would downgrade existing version") {
 		t.Fatalf("expected downgrade error, got %v", err)
@@ -422,5 +417,105 @@ func TestParseCPIVersion(t *testing.T) {
 				t.Errorf("parseCPIVersion(%q) = %+v, want %+v", tt.input, got, tt.want)
 			}
 		})
+	}
+}
+
+// CheckTMS is an online probe: it must NOT write last_validated_at or otherwise
+// mutate the config row (R3 — that field is owned by Reconfigure).
+func TestCheckTMS_DoesNotMutateConfig(t *testing.T) {
+	database := newTestDB(t)
+	seedCentralTmsGen(t, database, 5)
+	var before db.CentralTmsContext
+	database.First(&before)
+
+	mock := &mockTMSClient{nodes: []db.TransportNode{{ID: 1, Name: "N1"}}}
+	svc := &Service{DB: database, TMS: &mockTmsProvider{client: mock}}
+
+	if res := svc.CheckTMS(context.Background()); res.Status != "ok" {
+		t.Fatalf("CheckTMS status = %q, want ok (msg=%s)", res.Status, res.Message)
+	}
+
+	var after db.CentralTmsContext
+	database.First(&after)
+	if after.Generation != before.Generation {
+		t.Fatalf("generation changed %d → %d; CheckTMS must not touch the config row", before.Generation, after.Generation)
+	}
+	if after.LastValidatedAt != nil {
+		t.Fatal("CheckTMS must not write last_validated_at")
+	}
+}
+
+// CheckTenants returns a basic (CPI) tier for every tenant and a cas extension
+// only for tenants that have a CAS engine destination.
+func TestCheckTenants_TiersBasicAndCasExtension(t *testing.T) {
+	database := newTestDB(t)
+	withCas := db.CpiTenant{Name: "with-cas", PirApiDestinationName: "pir-a", CasEngineDestinationName: "cas-a", CfApiEndpoint: "a", CfOrg: "oa"}
+	noCas := db.CpiTenant{Name: "no-cas", PirApiDestinationName: "pir-b", CfApiEndpoint: "b", CfOrg: "ob"}
+	database.Create(&withCas)
+	database.Create(&noCas)
+
+	svc := &Service{
+		DB:  database,
+		CPI: &mockCpiProvider{getFunc: func(_ context.Context, _ uint) (cpi.IntegrationService, error) { return &mockCPIClient{}, nil }},
+		CAS: &mockCasProvider{client: &mockCasClient{}},
+	}
+
+	results := svc.CheckTenants(context.Background())
+	if len(results) != 2 {
+		t.Fatalf("got %d tenant results, want 2", len(results))
+	}
+
+	byName := map[string]TenantConnectivity{}
+	for _, r := range results {
+		byName[r.TenantName] = r
+	}
+
+	wc := byName["with-cas"]
+	if wc.Basic.Status != "ok" {
+		t.Errorf("with-cas basic = %q, want ok", wc.Basic.Status)
+	}
+	if _, ok := wc.Extensions["cas"]; !ok {
+		t.Error("with-cas missing cas extension")
+	}
+
+	nc := byName["no-cas"]
+	if nc.Basic.Status != "ok" {
+		t.Errorf("no-cas basic = %q, want ok", nc.Basic.Status)
+	}
+	if _, ok := nc.Extensions["cas"]; ok {
+		t.Error("no-cas should not have a cas extension")
+	}
+}
+
+// A RELEASED TR whose Content is empty must be rejected with an error, not
+// panic on Content[0] (RFC 033 §8.4 defensive fix).
+func TestTrExist_RejectsEmptyContent(t *testing.T) {
+	source := &db.CpiTenant{TmsSourceNodeName: "SRC-NODE"}
+	op := db.ArtifactTenantOperation{
+		ArtifactTechID:         "artifact-tech",
+		ArtifactVersion:        "1.0.0",
+		ArtifactType:           consts.Artifact_Type_Iflow,
+		TransportRequestNumber: "TR-3000",
+	}
+
+	svc := newTestService(nil, testServiceOpts{
+		tms: &mockTMSClient{
+			transportRequests: map[string]*tms.TransportRequestV1{
+				op.TransportRequestNumber: {
+					ID:      1,
+					State:   "RELEASED",
+					Origin:  source.TmsSourceNodeName,
+					Content: nil, // no content → must not panic on Content[0]
+				},
+			},
+		},
+	})
+
+	ok, err := svc.TrExist(context.Background(), &op, source)
+	if err == nil {
+		t.Fatal("expected error for TR with empty content, got nil")
+	}
+	if ok {
+		t.Fatal("expected false for TR with empty content")
 	}
 }

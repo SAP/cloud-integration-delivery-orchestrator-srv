@@ -7,12 +7,15 @@ import (
 	"strconv"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	gh "github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/github"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 
 	"github.com/gin-gonic/gin"
 )
+
+// snapshotOrphanedCode marks a completed snapshot whose pinned commit is no
+// longer resolvable in the currently-configured repo (RFC 010 · 13).
+const snapshotOrphanedCode = "SNAPSHOT_ORPHANED"
 
 // snapshotWithURL extends the DB model with a browser-friendly commit URL.
 type snapshotWithURL struct {
@@ -93,7 +96,7 @@ func (h *Handler) GetGitSnapshotFiles(ctx *gin.Context) {
 		// a dead error banner. All other errors keep their current mapping.
 		var orphan *service.OrphanedSnapshotError
 		if errors.As(err, &orphan) {
-			FailCode(ctx, http.StatusConflict, errcode.SnapshotOrphaned,
+			FailCode(ctx, http.StatusConflict, snapshotOrphanedCode,
 				"This snapshot's version is no longer available in the current repository. Re-sync to rebuild it.")
 			return
 		}

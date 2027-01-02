@@ -40,8 +40,8 @@ func (s *Service) BatchImportTenantOps(ctx context.Context, drID uint, opIDs []u
 			continue
 		}
 		// only queued(INITIAL), Failed(enable re-import) state can be triggered for import
-		if (op.ImportState != lifecycle.ImportQueued && op.ImportState != lifecycle.ImportFailed) || op.Tenant.TmsSourceNodeID != targetNodeID {
-			errOps[op.ID] = fmt.Errorf("cannot import artifact operation #%d(at TMS node %d) for target TMS node %d. Import State: %s", op.ID, op.Tenant.TmsSourceNodeID, targetNodeID, op.ImportState)
+		if (op.ImportState != lifecycle.ImportQueued && op.ImportState != lifecycle.ImportFailed) || op.TenantID != targetTenantID {
+			errOps[op.ID] = fmt.Errorf("cannot import artifact operation #%d (tenant %d) for target tenant %d. Import State: %s", op.ID, op.TenantID, targetTenantID, op.ImportState)
 			continue
 		}
 		trNumber, err := ToUint(op.TransportRequestNumber)
@@ -96,7 +96,7 @@ func (s *Service) BatchImportTenantOps(ctx context.Context, drID uint, opIDs []u
 			s.NotifyDrUpdated(drID)
 		}()
 
-		tmsClient, err := s.TmsSvc(ctx)
+		tmsClient, _, err := s.TMS.Get(ctx)
 		var actionID uint
 		if err == nil {
 			actionID, err = tmsClient.ImportTransportRequest(ctx, targetNodeID, trs)
@@ -219,7 +219,7 @@ func (s *Service) BatchDeployTenantOps(ctx context.Context, drID uint, opIDs []u
 
 		for i := range ops {
 			op := &ops[i]
-			cpiCli, err := s.CPI(ctx, op.Tenant.PirApiDestinationName)
+			cpiCli, err := s.CPI.Get(ctx, op.Tenant.ID)
 			if err != nil {
 				errOps[op.ID] = fmt.Errorf("failed to create cpi client for tenant %s: %s", op.Tenant.Name, err)
 				// mark as failed and continue

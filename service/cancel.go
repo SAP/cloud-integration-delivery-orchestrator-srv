@@ -29,7 +29,9 @@ func (s *Service) CancelDeliveryRequest(drID uint, userID string, reason string)
 	// cancellableStatuses guard at step 3 is the authoritative safety check.
 	if err := s.SyncDeliveryStatus(context.Background(), drID, userID); err != nil {
 		if !strings.Contains(err.Error(), "has not been approved yet") &&
-			!strings.Contains(err.Error(), "already in progress") {
+			!strings.Contains(err.Error(), "already in progress") &&
+			!strings.Contains(err.Error(), "has no resolved topology") &&
+			!strings.Contains(err.Error(), "is not supported by TMS sync") {
 			return fmt.Errorf("failed to sync delivery status before cancel: %s", err.Error())
 		}
 	}

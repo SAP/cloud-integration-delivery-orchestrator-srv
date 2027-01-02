@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 
 	"gorm.io/gorm"
@@ -14,7 +15,7 @@ import (
 // ErrTransitionNotAllowed is returned by TransitionLifecycle when the
 // requested event is not a valid transition from the tenant's current state.
 // Callers can use errors.Is to distinguish this from infrastructure errors.
-var ErrTransitionNotAllowed = errors.New("transition not allowed")
+var ErrTransitionNotAllowed = errcode.NewConflict("TRANSITION_NOT_ALLOWED", "transition not allowed")
 
 // LifecycleEvent represents a trigger that causes a TenantLifecycleState transition.
 type LifecycleEvent string
@@ -36,6 +37,12 @@ const (
 	// EventBootstrapFailed is fired when a bootstrap job reaches a terminal
 	// non-finished state (failed, waiting_user_action, partially_applied).
 	EventBootstrapFailed LifecycleEvent = "bootstrap_failed"
+
+	// EventReset is fired by ResetBootstrap to roll back to configured state,
+	// clearing all bootstrap product fields (PIR status/url/destination).
+	// Valid from: configured (idempotent), ready.
+	// NOT valid from: draft (nothing to reset) or readying (job running — §2.1.1).
+	EventReset LifecycleEvent = "reset"
 )
 
 // allowedTransitions defines the valid (currentState, event) → nextState edges.
@@ -55,17 +62,12 @@ var allowedTransitions = map[lifecycle.TenantLifecycleState]map[LifecycleEvent]l
 		// CfSpace after a typo).  Self-transition keeps the state at configured so
 		// SaveCfIdentity no longer needs to write lifecycle_state = draft directly.
 		EventCfIdentityConfigured: lifecycle.TenantConfigured,
-	},
-	lifecycle.TenantNotReady: {
-		EventBootstrapStarted: lifecycle.TenantReadying,
-		// Operator saves CF identity on a tenant that previously failed bootstrap
-		// (e.g. correcting the CfSpace GUID after a CF_SPACE_NOT_FOUND failure).
-		// Transitions to configured so the wizard can re-run apply.
-		EventCfIdentityConfigured: lifecycle.TenantConfigured,
+		// Reset: idempotent (already configured).
+		EventReset: lifecycle.TenantConfigured,
 	},
 	lifecycle.TenantReadying: {
 		EventBootstrapFinished: lifecycle.TenantReady,
-		EventBootstrapFailed:   lifecycle.TenantNotReady,
+		EventBootstrapFailed:   lifecycle.TenantConfigured,
 	},
 	lifecycle.TenantReady: {
 		// Operator intentionally re-applies bootstrap — e.g. to refresh service
@@ -74,6 +76,8 @@ var allowedTransitions = map[lifecycle.TenantLifecycleState]map[LifecycleEvent]l
 		// Operator re-saves CF identity on a ready tenant (e.g. updating CfSpace
 		// after a space migration).  Transitions to configured so they can re-run apply.
 		EventCfIdentityConfigured: lifecycle.TenantConfigured,
+		// Reset: roll back to configured, clearing all bootstrap products.
+		EventReset: lifecycle.TenantConfigured,
 	},
 }
 
@@ -104,6 +108,9 @@ func (s *Service) transitionLifecycleWithTx(tx *gorm.DB, tenantID uint, event Li
 	var tenant db.CpiTenant
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Select("id", "lifecycle_state").First(&tenant, tenantID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("TransitionLifecycle: %w (%d): %w", ErrTenantNotFound, tenantID, err)
+		}
 		return fmt.Errorf("TransitionLifecycle: fetch tenant %d: %w", tenantID, err)
 	}
 

@@ -99,7 +99,7 @@ func (s *SessionStore) Get(cookieValue string) (*SessionData, bool) {
 		return nil, false
 	}
 
-	if s.maxAge > 0 && time.Since(data.CreatedAt) > s.maxAge {
+	if s.isExpired(data) {
 		// Lazily remove the expired entry.
 		s.mu.Lock()
 		delete(s.sessions, id)
@@ -108,6 +108,18 @@ func (s *SessionStore) Get(cookieValue string) (*SessionData, bool) {
 	}
 
 	return data, true
+}
+
+// isExpired reports whether the session exceeded maxAge or its underlying XSUAA
+// access token has expired.
+func (s *SessionStore) isExpired(data *SessionData) bool {
+	if s.maxAge > 0 && time.Since(data.CreatedAt) > s.maxAge {
+		return true
+	}
+	if !data.TokenExpiry.IsZero() && time.Now().After(data.TokenExpiry) {
+		return true
+	}
+	return false
 }
 
 // Delete verifies the cookie signature and removes the session from the store.
@@ -185,7 +197,7 @@ func (s *SessionStore) cleanupLoop() {
 	for range ticker.C {
 		s.mu.Lock()
 		for id, data := range s.sessions {
-			if s.maxAge > 0 && time.Since(data.CreatedAt) > s.maxAge {
+			if s.isExpired(data) {
 				delete(s.sessions, id)
 			}
 		}

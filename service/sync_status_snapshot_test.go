@@ -9,28 +9,26 @@ import (
 
 func TestCaptureDrSnapshot_OpsKeyEquality(t *testing.T) {
 	svc := newTestService(nil)
+	tc := newTestCleanup(t)
 
 	// Create a DR with two ops
-	dr := db.DeliveryRequest{
+	dr := seedDeliveryRequest(t, tc, db.DeliveryRequest{
 		AggregateStatus: lifecycle.AggImporting,
 		CreatedBy:       "test",
 		UpdatedBy:       "test",
-	}
-	if err := svc.DB.Create(&dr).Error; err != nil {
-		t.Fatal(err)
-	}
-	op1 := db.ArtifactTenantOperation{
+	})
+	op1 := seedOp(t, db.ArtifactTenantOperation{
 		DeliveryRequestID: dr.ID,
+		TenantID:          dr.SourceTenantID,
 		ImportState:       lifecycle.ImportNotStarted,
 		DeployState:       lifecycle.DeployNotStarted,
-	}
-	op2 := db.ArtifactTenantOperation{
+	})
+	op2 := seedOp(t, db.ArtifactTenantOperation{
 		DeliveryRequestID: dr.ID,
+		TenantID:          dr.SourceTenantID,
 		ImportState:       lifecycle.ImportComplete,
 		DeployState:       lifecycle.DeployNotStarted,
-	}
-	svc.DB.Create(&op1)
-	svc.DB.Create(&op2)
+	})
 
 	// Capture twice with no changes → OpsKey should be identical
 	snap1 := svc.captureDrSnapshot(dr.ID)
@@ -61,21 +59,17 @@ func TestCaptureDrSnapshot_OpsKeyEquality(t *testing.T) {
 	if snap4.OpsKey == snap3.OpsKey {
 		t.Errorf("OpsKey should differ after deploy state change\n  before: %s\n  after:  %s", snap3.OpsKey, snap4.OpsKey)
 	}
-
-	// Cleanup
-	svc.DB.Where("delivery_request_id = ?", dr.ID).Delete(&db.ArtifactTenantOperation{})
-	svc.DB.Delete(&dr)
 }
 
 func TestCaptureDrSnapshot_StatusChange(t *testing.T) {
 	svc := newTestService(nil)
+	tc := newTestCleanup(t)
 
-	dr := db.DeliveryRequest{
+	dr := seedDeliveryRequest(t, tc, db.DeliveryRequest{
 		AggregateStatus: lifecycle.AggImporting,
 		CreatedBy:       "test",
 		UpdatedBy:       "test",
-	}
-	svc.DB.Create(&dr)
+	})
 
 	snap1 := svc.captureDrSnapshot(dr.ID)
 
@@ -90,20 +84,17 @@ func TestCaptureDrSnapshot_StatusChange(t *testing.T) {
 	if snap1.OpsKey != snap2.OpsKey {
 		t.Errorf("OpsKey should be equal when only status changed\n  got1: %s\n  got2: %s", snap1.OpsKey, snap2.OpsKey)
 	}
-
-	// Cleanup
-	svc.DB.Delete(&dr)
 }
 
 func TestCaptureDrSnapshot_EmptyOps(t *testing.T) {
 	svc := newTestService(nil)
+	tc := newTestCleanup(t)
 
-	dr := db.DeliveryRequest{
+	dr := seedDeliveryRequest(t, tc, db.DeliveryRequest{
 		AggregateStatus: lifecycle.AggPending,
 		CreatedBy:       "test",
 		UpdatedBy:       "test",
-	}
-	svc.DB.Create(&dr)
+	})
 
 	snap1 := svc.captureDrSnapshot(dr.ID)
 	snap2 := svc.captureDrSnapshot(dr.ID)
@@ -113,8 +104,9 @@ func TestCaptureDrSnapshot_EmptyOps(t *testing.T) {
 	}
 
 	// Add an op → OpsKey should change
-	svc.DB.Create(&db.ArtifactTenantOperation{
+	seedOp(t, db.ArtifactTenantOperation{
 		DeliveryRequestID: dr.ID,
+		TenantID:          dr.SourceTenantID,
 		ImportState:       lifecycle.ImportNotStarted,
 		DeployState:       lifecycle.DeployNotStarted,
 	})
@@ -123,10 +115,6 @@ func TestCaptureDrSnapshot_EmptyOps(t *testing.T) {
 	if snap3.OpsKey == snap1.OpsKey {
 		t.Errorf("OpsKey should differ after adding an op\n  before: %s\n  after:  %s", snap1.OpsKey, snap3.OpsKey)
 	}
-
-	// Cleanup
-	svc.DB.Where("delivery_request_id = ?", dr.ID).Delete(&db.ArtifactTenantOperation{})
-	svc.DB.Delete(&dr)
 }
 
 func TestCaptureDrSnapshot_NonExistentDR(t *testing.T) {

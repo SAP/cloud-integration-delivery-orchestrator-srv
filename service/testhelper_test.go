@@ -2,69 +2,45 @@ package service
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/internal/testpg"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cas"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/env"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tms"
 
 	"go.uber.org/zap"
-	"gorm.io/driver/postgres"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
-var testDB *gorm.DB
+var (
+	pgServer *testpg.Server
+	testDB   *gorm.DB
+)
 
 func TestMain(m *testing.M) {
-	var dialector gorm.Dialector
-	usingSQLite := false
-
-	if uri := os.Getenv("LOCAL_POSTGRES_URI"); uri != "" {
-		conn, err := sql.Open("pgx", uri)
-		if err != nil {
-			fmt.Printf("FATAL: failed to open postgres: %v\n", err)
-			os.Exit(1)
-		}
-		dialector = postgres.New(postgres.Config{Conn: conn})
-		fmt.Fprintln(os.Stderr, "INFO: using PostgreSQL for tests")
-	} else {
-		usingSQLite = true
-		dialector = sqlite.Open("file::memory:?cache=shared&_busy_timeout=5000")
-		fmt.Fprintln(os.Stderr, "INFO: using SQLite (in-memory) for tests")
+	var err error
+	pgServer, err = testpg.Start()
+	if err != nil {
+		fmt.Printf("FATAL: %v\n", err)
+		os.Exit(1)
 	}
 
-	var err error
-	testDB, err = gorm.Open(dialector, &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
+	testDB, err = pgServer.OpenDefault()
 	if err != nil {
+		pgServer.Stop()
 		fmt.Printf("FATAL: failed to initialize gorm: %v\n", err)
 		os.Exit(1)
-	}
-
-	sqlDB, err := testDB.DB()
-	if err != nil {
-		fmt.Printf("FATAL: failed to get sql.DB: %v\n", err)
-		os.Exit(1)
-	}
-	if usingSQLite {
-		// Coverage-instrumented tests make concurrent writes more likely to overlap.
-		// Keep SQLite on a single shared connection and wait briefly on locks so
-		// async service tests remain stable without changing production behavior.
-		sqlDB.SetMaxOpenConns(1)
-		if _, err := sqlDB.Exec("PRAGMA busy_timeout = 5000"); err != nil {
-			fmt.Printf("FATAL: failed to set sqlite busy_timeout: %v\n", err)
-			os.Exit(1)
-		}
 	}
 
 	if err := testDB.AutoMigrate(
@@ -77,50 +53,122 @@ func TestMain(m *testing.M) {
 		&db.ArtifactTenantOperation{},
 		&db.Condition{},
 		&db.GitArtifactSnapshot{},
+		&db.TenantBootstrapJob{},
+		&db.DataMigration{},
+		&db.DeliveryTopology{},
+		&db.DeliveryTopologyRevision{},
 	); err != nil {
+		pgServer.Stop()
 		fmt.Printf("FATAL: failed to migrate: %v\n", err)
 		os.Exit(1)
 	}
 
-	os.Exit(m.Run())
+	code := m.Run()
+	pgServer.Stop()
+	os.Exit(code)
 }
 
 // testServiceOpts holds optional dependencies for building a test Service.
 type testServiceOpts struct {
-	tms          TransportService
-	cas          CasService
+	tms          tms.TransportService
+	cas          cas.CasService
 	notifier     Notifier
 	getUserEmail func(ctx context.Context, userID string) (string, error)
 }
 
-// newTestService creates a Service wired to testDB with a given mock CPI factory.
+// --- Mock providers that satisfy TmsProvider / CpiProvider / CasProvider ---
+
+type mockTmsProvider struct {
+	client         tms.TransportService
+	reconfigureErr error // when set, Reconfigure returns this without running commit
+
+	// db, when set, lets Get report the live CentralTmsContext generation —
+	// mirroring the real manager, whose cached generation equals the DB row it
+	// cold-loaded from. Tests that exercise the L20 version check wire this to the
+	// same DB the service uses; left nil, Get reports generation 0.
+	db *gorm.DB
+}
+
+func (m *mockTmsProvider) Get(_ context.Context) (tms.TransportService, uint64, error) {
+	if m.client == nil {
+		return nil, 0, fmt.Errorf("TMS not configured in test")
+	}
+	var gen uint64
+	if m.db != nil {
+		var row db.CentralTmsContext
+		if err := m.db.First(&row).Error; err == nil {
+			gen = row.Generation
+		}
+	}
+	return m.client, gen, nil
+}
+func (m *mockTmsProvider) Destination(_ context.Context) (cf.Destination, error) {
+	return cf.Destination{}, fmt.Errorf("Destination not configured in test")
+}
+func (m *mockTmsProvider) RuntimeInfo(_ context.Context) (tms.RuntimeInfo, error) {
+	if m.client == nil {
+		return tms.RuntimeInfo{}, fmt.Errorf("TMS not configured in test")
+	}
+	return tms.RuntimeInfo{Loaded: true}, nil
+}
+
+func (m *mockTmsProvider) Reconfigure(_ context.Context, destName string, commit func(cf.Destination, time.Time) (uint64, error)) (tms.RuntimeInfo, error) {
+	if m.reconfigureErr != nil {
+		return tms.RuntimeInfo{}, m.reconfigureErr
+	}
+	if _, err := commit(cf.Destination{Name: destName}, time.Now()); err != nil {
+		return tms.RuntimeInfo{}, err
+	}
+	return tms.RuntimeInfo{Loaded: true, DestinationName: destName}, nil
+}
+
+type mockCpiProvider struct {
+	getFunc     func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error)
+	invalidated []uint // tenant IDs passed to Invalidate, in order
+}
+
+func (m *mockCpiProvider) Get(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
+	if m.getFunc == nil {
+		return nil, fmt.Errorf("CPI not configured in test")
+	}
+	return m.getFunc(ctx, tenantID)
+}
+
+func (m *mockCpiProvider) Invalidate(tenantID uint) { m.invalidated = append(m.invalidated, tenantID) }
+
+type mockCasProvider struct {
+	client      cas.CasService
+	invalidated []uint
+}
+
+func (m *mockCasProvider) Get(_ context.Context, _ uint) (cas.CasService, error) {
+	if m.client == nil {
+		return nil, fmt.Errorf("CAS not configured in test")
+	}
+	return m.client, nil
+}
+
+func (m *mockCasProvider) Invalidate(tenantID uint) { m.invalidated = append(m.invalidated, tenantID) }
+
+// newTestService creates a Service wired to testDB with a given mock CPI factory function.
 // It sets sensible defaults for TMS/Notifier/GetUserEmail (no-op mocks) so that
 // existing tests that only care about CPI continue to work unchanged.
-// Automatically skips the calling test when testDB is nil.
-func newTestService(factory IntegrationFactory, opts ...testServiceOpts) *Service {
+func newTestService(cpiGet func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error), opts ...testServiceOpts) *Service {
 	l, _ := zap.NewDevelopment()
 	svc := &Service{
 		DB:     testDB,
 		Logger: l.Sugar(),
-		CPI:    factory,
-		TmsSvc: func(ctx context.Context) (TransportService, error) {
-			return nil, fmt.Errorf("TMS not configured in test")
-		},
-		CAS: func(ctx context.Context, tenantID uint) (CasService, error) {
-			return nil, fmt.Errorf("CAS not configured in test")
-		},
+		CPI:    &mockCpiProvider{getFunc: cpiGet},
+		TMS:    &mockTmsProvider{},
+		CAS:    &mockCasProvider{},
 	}
 	if len(opts) > 0 {
 		o := opts[0]
 		if o.tms != nil {
-			svc.TmsSvc = func(ctx context.Context) (TransportService, error) {
-				return o.tms, nil
-			}
+			svc.TMS = &mockTmsProvider{client: o.tms}
 		}
 		if o.cas != nil {
-			svc.CAS = func(ctx context.Context, tenantID uint) (CasService, error) {
-				return o.cas, nil
-			}
+			svc.CAS = &mockCasProvider{client: o.cas}
 		}
 		if o.notifier != nil {
 			svc.Notifier = o.notifier
@@ -146,6 +194,7 @@ func newTestService(factory IntegrationFactory, opts ...testServiceOpts) *Servic
 type testCleanup struct {
 	t                 *testing.T
 	tenantIDs         []uint
+	topoIDs           []uint
 	ruleIDs           []uint
 	drIDs             []uint
 	cleanIncludedPkgs bool // whether to clean VersionCompareIncludedPackage table
@@ -153,7 +202,7 @@ type testCleanup struct {
 
 // newTestCleanup registers a t.Cleanup that deletes all tracked records
 // in the correct order to respect FK constraints:
-// conditions → ops → artifacts → DRs → snapshots → rules → tenants
+// conditions → ops → artifacts → DRs → snapshots → rules → topologies → tenants
 // It uses Unscoped to also remove soft-deleted records.
 func newTestCleanup(t *testing.T) *testCleanup {
 	t.Helper()
@@ -163,9 +212,10 @@ func newTestCleanup(t *testing.T) *testCleanup {
 		if tc.cleanIncludedPkgs {
 			testDB.Unscoped().Where("1 = 1").Delete(&db.VersionCompareIncludedPackage{})
 		}
-		// Delete conditions, ops, DRs for tracked delivery requests
+		// Delete conditions, git snapshots, ops, DRs for tracked delivery requests
 		if len(tc.drIDs) > 0 {
 			testDB.Unscoped().Where("delivery_request_id IN ?", tc.drIDs).Delete(&db.Condition{})
+			testDB.Unscoped().Where("delivery_request_id IN ?", tc.drIDs).Delete(&db.GitArtifactSnapshot{})
 			testDB.Unscoped().Where("delivery_request_id IN ?", tc.drIDs).Delete(&db.ArtifactTenantOperation{})
 			testDB.Unscoped().Where("id IN ?", tc.drIDs).Delete(&db.DeliveryRequest{})
 		}
@@ -173,30 +223,37 @@ func newTestCleanup(t *testing.T) *testCleanup {
 		if len(tc.ruleIDs) > 0 {
 			testDB.Unscoped().Where("delivery_rule_id IN ?", tc.ruleIDs).Delete(&db.VersionCompareSnapshot{})
 		}
-		// Delete rules (also clears the delivery_rule_included_tenants join table via GORM association)
+		// Delete rules
 		if len(tc.ruleIDs) > 0 {
-			for _, id := range tc.ruleIDs {
-				var rule db.DeliveryRule
-				rule.ID = id
-				testDB.Model(&rule).Association("IncludedTenants").Clear()
-			}
 			testDB.Unscoped().Where("id IN ?", tc.ruleIDs).Delete(&db.DeliveryRule{})
+		}
+		// Delete topologies & revisions (inside a tx so revisions are never
+		// orphaned if a topology row still has an FK reference).
+		if len(tc.topoIDs) > 0 {
+			_ = testDB.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Unscoped().Where("topology_id IN ?", tc.topoIDs).Delete(&db.DeliveryTopologyRevision{}).Error; err != nil {
+					return err
+				}
+				return tx.Unscoped().Where("id IN ?", tc.topoIDs).Delete(&db.DeliveryTopology{}).Error
+			})
 		}
 		// Delete tenants
 		if len(tc.tenantIDs) > 0 {
+			testDB.Unscoped().Where("cpi_tenant_id IN ?", tc.tenantIDs).Delete(&db.GitArtifactSnapshot{})
 			testDB.Unscoped().Where("id IN ?", tc.tenantIDs).Delete(&db.CpiTenant{})
 		}
 	})
 	return tc
 }
 
-func (tc *testCleanup) trackTenant(id uint) { tc.tenantIDs = append(tc.tenantIDs, id) }
-func (tc *testCleanup) trackRule(id uint)   { tc.ruleIDs = append(tc.ruleIDs, id) }
-func (tc *testCleanup) trackDR(id uint)     { tc.drIDs = append(tc.drIDs, id) }
+func (tc *testCleanup) trackTenant(id uint)   { tc.tenantIDs = append(tc.tenantIDs, id) }
+func (tc *testCleanup) trackTopology(id uint) { tc.topoIDs = append(tc.topoIDs, id) }
+func (tc *testCleanup) trackRule(id uint)     { tc.ruleIDs = append(tc.ruleIDs, id) }
+func (tc *testCleanup) trackDR(id uint)       { tc.drIDs = append(tc.drIDs, id) }
 
 // --- Mock CPI Client ---
 
-// mockCPIClient implements IntegrationService for testing.
+// mockCPIClient implements cpi.IntegrationService for testing.
 type mockCPIClient struct {
 	packages       []cpi.CPIPackage
 	packagesErr    error
@@ -241,6 +298,7 @@ func (m *mockCPIClient) GetDesignTimeArtifact(ctx context.Context, artifactID, v
 func (m *mockCPIClient) DownloadArtifactZip(ctx context.Context, artifactID, version string, artifactType consts.ArtifactType) ([]byte, error) {
 	return nil, nil
 }
+func (m *mockCPIClient) Authenticate(ctx context.Context) error { return nil }
 
 // mockCPIClientWithDesignTime extends the mock to return specific design-time versions.
 // Used by tests that exercise checkVersionDowngradeInTenant.
@@ -336,7 +394,7 @@ func waitFor(t *testing.T, description string, fn func() error) {
 
 // --- Seed Helpers ---
 
-// seedTenant creates a CpiTenant in the test DB, tracks it for cleanup, and returns it.
+// seedTenant creates an onboarded CpiTenant in the test DB, tracks it for cleanup, and returns it.
 func seedTenant(t *testing.T, tc *testCleanup, name string) db.CpiTenant {
 	t.Helper()
 	tenant := db.CpiTenant{
@@ -344,8 +402,9 @@ func seedTenant(t *testing.T, tc *testCleanup, name string) db.CpiTenant {
 		PirApiDestinationName: name, // use tenant name as destination key for mock dispatch
 		// CfApiEndpoint and CfOrg must be unique across active tenants (B1 fix).
 		// Use the tenant name as a stable, distinct placeholder.
-		CfApiEndpoint: "https://api.test/" + name,
-		CfOrg:         "org-" + name,
+		CfApiEndpoint:  "https://api.test/" + name,
+		CfOrg:          "org-" + name,
+		LifecycleState: lifecycle.TenantReady,
 	}
 	if err := testDB.Create(&tenant).Error; err != nil {
 		t.Fatalf("seedTenant(%s) failed: %v", name, err)
@@ -354,15 +413,71 @@ func seedTenant(t *testing.T, tc *testCleanup, name string) db.CpiTenant {
 	return tenant
 }
 
-// seedRule creates a DeliveryRule, tracks it for cleanup, and returns it.
+// seedTopologyForRule creates a DIRECT DeliveryTopology covering source and any
+// non-source tenants in included, tracks it for cleanup, and returns its ID.
+func seedTopologyForRule(t *testing.T, tc *testCleanup, topoName string, source db.CpiTenant, included []db.CpiTenant) uint {
+	t.Helper()
+	// Normalize name to lowercase DNS-1123 subdomain so topology.Validate accepts it.
+	var sb strings.Builder
+	for _, r := range strings.ToLower(topoName) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteByte('-')
+		}
+	}
+	norm := strings.Trim(sb.String(), "-")
+	if norm == "" {
+		norm = "test-topo"
+	}
+	stages := []db.TopologyStage{
+		{Name: "source", Members: db.TopologyMembers{Tenants: []string{source.Name}}},
+	}
+	var targetNames []string
+	for _, tn := range included {
+		if tn.ID != source.ID && tn.Name != "" {
+			targetNames = append(targetNames, tn.Name)
+		}
+	}
+	if len(targetNames) > 0 {
+		stages = append(stages, db.TopologyStage{
+			Name:     "target",
+			Upstream: "source",
+			Members:  db.TopologyMembers{Tenants: targetNames},
+		})
+	}
+	def := db.TopologyDefinition{
+		Name:          norm,
+		TransportMode: db.TransportModeDirect,
+		Stages:        stages,
+	}
+	row := db.DeliveryTopology{Name: norm, CurrentRevision: 1}
+	if err := testDB.Create(&row).Error; err != nil {
+		t.Fatalf("seedTopology(%s) failed: %v", norm, err)
+	}
+	rev := db.DeliveryTopologyRevision{
+		TopologyID:     row.ID,
+		Revision:       1,
+		Definition:     def,
+		DefinitionHash: fmt.Sprintf("test-hash-%d", row.ID),
+	}
+	if err := testDB.Create(&rev).Error; err != nil {
+		t.Fatalf("seedTopology revision(%s) failed: %v", norm, err)
+	}
+	tc.trackTopology(row.ID)
+	return row.ID
+}
+
+// seedRule creates a DeliveryRule bound to a topology covering source and
+// included tenants, tracks both for cleanup, and returns the rule.
 func seedRule(t *testing.T, tc *testCleanup, name string, source db.CpiTenant, included []db.CpiTenant, active bool) db.DeliveryRule {
 	t.Helper()
+	topoID := seedTopologyForRule(t, tc, "topo-"+name, source, included)
 	rule := db.DeliveryRule{
-		Name:            name,
-		SourceTenantID:  source.ID,
-		IncludedTenants: included,
-		Active:          active,
-		VersionPattern:  "*",
+		Name:           name,
+		TopologyID:     &topoID,
+		Active:         active,
+		VersionPattern: "*",
 	}
 	if err := testDB.Create(&rule).Error; err != nil {
 		t.Fatalf("seedRule(%s) failed: %v", name, err)
@@ -400,10 +515,14 @@ func waitForSnapshotComplete(t *testing.T, ruleID uint, timeout time.Duration) {
 
 // --- Mock TMS Client ---
 
-// mockTMSClient implements TransportService for testing.
+// mockTMSClient implements tms.TransportService for testing.
 type mockTMSClient struct {
 	nodes    []db.TransportNode
 	nodesErr error
+
+	// getNodesWait, when > 0, makes GetNodes sleep before returning. Used to
+	// widen the validate→commit window in concurrency tests.
+	getNodesWait time.Duration
 
 	routes    []db.TransportRoute
 	routesErr error
@@ -421,6 +540,9 @@ type mockTMSClient struct {
 }
 
 func (m *mockTMSClient) GetNodes(ctx context.Context) ([]db.TransportNode, error) {
+	if m.getNodesWait > 0 {
+		time.Sleep(m.getNodesWait)
+	}
 	return m.nodes, m.nodesErr
 }
 func (m *mockTMSClient) GetRoutes(ctx context.Context) ([]db.TransportRoute, error) {
@@ -497,17 +619,17 @@ func (m *failingNotifier) OnDeliveryComment(issueKey string, drID uint, message 
 
 // --- Mock CAS Client ---
 
-// mockCasClient implements CasService for testing.
+// mockCasClient implements cas.CasService for testing.
 type mockCasClient struct {
-	catalog        []cas.CatalogContentResource
-	catalogErr     error
-	exportResp     *cas.ExportResponse
-	exportErr      error
-	pollStatus     *cas.OperationStatus
-	pollErr        error
-	opConfig       *cas.OperationConfig
-	opConfigErr    error
-	panicOnExport  bool // if true, TriggerExport panics instead of returning
+	catalog       []cas.CatalogContentResource
+	catalogErr    error
+	exportResp    *cas.ExportResponse
+	exportErr     error
+	pollStatus    *cas.OperationStatus
+	pollErr       error
+	opConfig      *cas.OperationConfig
+	opConfigErr   error
+	panicOnExport bool // if true, TriggerExport panics instead of returning
 }
 
 func (m *mockCasClient) ListCloudIntegrationResources(_ context.Context, _ []string) ([]cas.CatalogContentResource, error) {
@@ -525,12 +647,43 @@ func (m *mockCasClient) PollOperation(_ context.Context, _ string) (*cas.Operati
 func (m *mockCasClient) GetOperationConfig(_ context.Context, _ string) (*cas.OperationConfig, error) {
 	return m.opConfig, m.opConfigErr
 }
+func (m *mockCasClient) Authenticate(_ context.Context) error { return nil }
 
 // --- Additional Seed Helpers ---
 
+var seedSeq atomic.Uint64
+
 // seedDeliveryRequest creates a DR in the test DB, tracks it for cleanup, and returns it.
+// When SourceTenantID or DeliveryRuleID is omitted (0), a minimal backing tenant
+// and/or rule is created automatically so real PostgreSQL foreign-key constraints hold.
 func seedDeliveryRequest(t *testing.T, tc *testCleanup, dr db.DeliveryRequest) db.DeliveryRequest {
 	t.Helper()
+	if dr.SourceTenantID == 0 {
+		seq := seedSeq.Add(1)
+		src := db.CpiTenant{
+			Name:          fmt.Sprintf("seed-src-%d", seq),
+			CfApiEndpoint: "https://api.cf.test.local",
+			CfOrg:         fmt.Sprintf("seed-org-%d", seq),
+		}
+		if err := testDB.Create(&src).Error; err != nil {
+			t.Fatalf("seedDeliveryRequest: create default source tenant: %v", err)
+		}
+		tc.trackTenant(src.ID)
+		dr.SourceTenantID = src.ID
+	}
+	if dr.DeliveryRuleID == 0 {
+		seq := seedSeq.Add(1)
+		rule := db.DeliveryRule{
+			Name:           fmt.Sprintf("seed-rule-%d", seq),
+			VersionPattern: "*.*.*",
+			Active:         true,
+		}
+		if err := testDB.Create(&rule).Error; err != nil {
+			t.Fatalf("seedDeliveryRequest: create default delivery rule: %v", err)
+		}
+		tc.trackRule(rule.ID)
+		dr.DeliveryRuleID = rule.ID
+	}
 	if err := testDB.Create(&dr).Error; err != nil {
 		t.Fatalf("seedDeliveryRequest failed: %v", err)
 	}

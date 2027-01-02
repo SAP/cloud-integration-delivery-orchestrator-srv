@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/cloudfoundry-community/go-cfenv"
 	cpiotel "github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/otel"
+	"github.com/cloudfoundry-community/go-cfenv"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -89,12 +89,6 @@ func xsuaaByPlan(plan string) Credentials {
 	}
 	Logger().Panicf("Failed to find xsuaa service binding with plan '%s'", plan)
 	panic("unreachable") // satisfy compiler
-}
-
-// OAuthUaaCredential returns credentials from the xsuaa binding with plan="application".
-// Used for OAuth2 login flows.
-func OAuthUaaCredential() Credentials {
-	return xsuaaByPlan("application")
 }
 
 // ApiUaaCredential returns credentials from the xsuaa binding with plan="apiaccess".

@@ -23,17 +23,17 @@ func TestTransitionLifecycle_ValidTransitions(t *testing.T) {
 		// CONFIGURED edges
 		{"configured→readying via bootstrap_started", lifecycle.TenantConfigured, EventBootstrapStarted, lifecycle.TenantReadying},
 
-		// NOT_READY edges
-		{"not_ready→readying via bootstrap_started", lifecycle.TenantNotReady, EventBootstrapStarted, lifecycle.TenantReadying},
-		{"not_ready→configured via cf_identity_configured", lifecycle.TenantNotReady, EventCfIdentityConfigured, lifecycle.TenantConfigured},
-
 		// READYING edges
 		{"readying→ready via bootstrap_finished", lifecycle.TenantReadying, EventBootstrapFinished, lifecycle.TenantReady},
-		{"readying→not_ready via bootstrap_failed", lifecycle.TenantReadying, EventBootstrapFailed, lifecycle.TenantNotReady},
+		{"readying→configured via bootstrap_failed", lifecycle.TenantReadying, EventBootstrapFailed, lifecycle.TenantConfigured},
 
 		// READY edges
 		{"ready→readying via bootstrap_started", lifecycle.TenantReady, EventBootstrapStarted, lifecycle.TenantReadying},
 		{"ready→configured via cf_identity_configured", lifecycle.TenantReady, EventCfIdentityConfigured, lifecycle.TenantConfigured},
+		{"ready→configured via reset", lifecycle.TenantReady, EventReset, lifecycle.TenantConfigured},
+
+		// RESET edges (configured is idempotent)
+		{"configured→configured via reset", lifecycle.TenantConfigured, EventReset, lifecycle.TenantConfigured},
 	}
 
 	svc := newTestService(nil)
@@ -85,10 +85,6 @@ func TestTransitionLifecycle_InvalidTransitions(t *testing.T) {
 		{"configured rejects bootstrap_finished", lifecycle.TenantConfigured, EventBootstrapFinished},
 		{"configured rejects bootstrap_failed", lifecycle.TenantConfigured, EventBootstrapFailed},
 
-		// NOT_READY cannot receive bootstrap outcomes (but CAN receive cf_identity_configured to re-configure)
-		{"not_ready rejects bootstrap_finished", lifecycle.TenantNotReady, EventBootstrapFinished},
-		{"not_ready rejects bootstrap_failed", lifecycle.TenantNotReady, EventBootstrapFailed},
-
 		// READYING cannot receive cf_identity_configured or bootstrap outcome events
 		{"readying rejects cf_identity_configured", lifecycle.TenantReadying, EventCfIdentityConfigured},
 		{"readying rejects bootstrap_started", lifecycle.TenantReadying, EventBootstrapStarted},
@@ -96,6 +92,10 @@ func TestTransitionLifecycle_InvalidTransitions(t *testing.T) {
 		// READY cannot receive bootstrap outcomes (but CAN receive cf_identity_configured to re-configure)
 		{"ready rejects bootstrap_finished", lifecycle.TenantReady, EventBootstrapFinished},
 		{"ready rejects bootstrap_failed", lifecycle.TenantReady, EventBootstrapFailed},
+
+		// DRAFT and READYING cannot be reset
+		{"draft rejects reset", lifecycle.TenantDraft, EventReset},
+		{"readying rejects reset", lifecycle.TenantReadying, EventReset},
 	}
 
 	svc := newTestService(nil)

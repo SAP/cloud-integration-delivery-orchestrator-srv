@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
@@ -18,88 +19,157 @@ import (
 )
 
 func (h *Handler) CreateDr(c *gin.Context) {
-	var dr db.DeliveryRequest
-	var err error
-	if err = c.ShouldBindJSON(&dr); err != nil {
+	var req struct {
+		Name           string `json:"Name"`
+		Description    string `json:"Description"`
+		JiraLink       string `json:"JiraLink"`
+		DeliveryRuleID uint   `json:"DeliveryRuleID"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		Fail(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	if dr.DeliveryRule.ID == 0 {
+	if req.DeliveryRuleID == 0 {
 		Fail(c, http.StatusBadRequest, "missing delivery rule")
 		return
 	}
-	if dr.Name == "" {
+	if req.Name == "" {
 		Fail(c, http.StatusBadRequest, "missing name")
 		return
 	}
 
-	if err := checkJIRA(dr.JiraLink, dr.DeliveryRule); err != nil {
+	rule, err := h.svc.GetDeliveryRuleWithAcc(req.DeliveryRuleID)
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	if err := checkJIRA(req.JiraLink, rule); err != nil {
 		Fail(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	var rule db.DeliveryRule
-	if rule, err = h.svc.GetDeliveryRuleWithAcc(dr.DeliveryRule.ID); err != nil {
-		Fail(c, http.StatusInternalServerError, fmt.Errorf("failed to generate target routes and nodes: %s", err).Error())
+
+	resolved, sourceTenantID, err := h.svc.ResolveTopologyForRule(c.Request.Context(), &rule)
+	if err != nil {
+		FailErr(c, err)
 		return
 	}
-	dr.SourceTenantID = rule.SourceTenantID
-	dr.DeliveryRuleID = rule.ID
-
-	dr.AggregateStatus = lifecycle.AggPending
 
 	user := service.UserID(c)
-	dr.CreatedBy, dr.UpdatedBy = user, user
+	dr := db.DeliveryRequest{
+		Name:             req.Name,
+		Description:      req.Description,
+		JiraLink:         req.JiraLink,
+		SourceTenantID:   sourceTenantID,
+		DeliveryRuleID:   rule.ID,
+		ResolvedTopology: resolved,
+		AggregateStatus:  lifecycle.AggPending,
+		CreatedBy:        user,
+		UpdatedBy:        user,
+	}
 
 	if err := h.svc.CreateDeliveryRequest(&dr); err != nil {
 		Fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
+	dr.DeliveryRule = rule
 	OK(c, dr)
 }
 
 // update DeliveryRequest, not including ops
 func (h *Handler) UpdateDr(c *gin.Context) {
-	var dr db.DeliveryRequest
-	if err := c.ShouldBindJSON(&dr); err != nil {
+	var req struct {
+		ID             uint   `json:"ID"`
+		Name           string `json:"Name"`
+		Description    string `json:"Description"`
+		JiraLink       string `json:"JiraLink"`
+		DeliveryRuleID uint   `json:"DeliveryRuleID"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		Fail(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	var existing db.DeliveryRequest
-	if err := h.db.First(&existing, dr.ID).Error; err != nil {
-		Fail(c, http.StatusNotFound, fmt.Sprintf("delivery request id %d not found", dr.ID))
+	if err := h.db.First(&existing, req.ID).Error; err != nil {
+		Fail(c, http.StatusNotFound, fmt.Sprintf("delivery request id %d not found", req.ID))
+		return
+	}
+	if existing.ApprovedAt != nil {
+		FailErr(c, service.ErrDrFrozen)
 		return
 	}
 	if existing.AggregateStatus != lifecycle.AggPending && existing.AggregateStatus != lifecycle.AggWaitingApprove {
 		Fail(c, http.StatusBadRequest, "only pending or waiting approval delivery request can be updated")
 		return
 	}
-	rule, err := h.svc.GetDeliveryRuleWithAcc(dr.DeliveryRule.ID)
-	if err != nil {
-		Fail(c, http.StatusInternalServerError, err.Error())
+	if req.DeliveryRuleID != 0 && req.DeliveryRuleID != existing.DeliveryRuleID {
+		FailCode(c, http.StatusBadRequest, "DR_RULE_IMMUTABLE", "delivery rule cannot be changed after delivery request creation")
+		return
+	}
+	if req.Name == "" {
+		Fail(c, http.StatusBadRequest, "name cannot be empty")
 		return
 	}
 	user := service.UserID(c)
 	// check and update JIRA
-	if existing.JiraLink != dr.JiraLink {
-		if err := checkJIRA(dr.JiraLink, rule); err != nil {
+	if existing.JiraLink != req.JiraLink {
+		rule, err := h.svc.GetDeliveryRuleWithAcc(existing.DeliveryRuleID)
+		if err != nil {
+			Fail(c, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := checkJIRA(req.JiraLink, rule); err != nil {
 			Fail(c, http.StatusBadRequest, err.Error())
 			return
 		}
-		existing.JiraLink = dr.JiraLink
-		existing.UpdatedBy = user
+		existing.JiraLink = req.JiraLink
 	}
-	if existing.DeliveryRuleID != dr.DeliveryRule.ID {
-		// TODO: check artifact ops in this dr. prevent changing rule if ops has different source tenant id
-		existing.DeliveryRuleID = dr.DeliveryRule.ID
-		dr.UpdatedBy = user
-	}
-	existing.Name = dr.Name
-	if err := h.db.Updates(&existing).Error; err != nil {
+	if err := h.db.Model(&existing).Updates(map[string]any{
+		"name":        req.Name,
+		"description": req.Description,
+		"jira_link":   existing.JiraLink,
+		"updated_by":  user,
+	}).Error; err != nil {
 		Fail(c, http.StatusInternalServerError, err.Error())
 		return
 	}
+	existing.Name = req.Name
+	existing.Description = req.Description
+	existing.UpdatedBy = user
 	h.svc.NotifyDrUpdated(existing.ID)
+	OK(c, existing)
+}
+
+// HandleRefreshTopology refreshes a pending/waiting-approval DR's resolved
+// topology draft against the current revision of its bound topology (P2 Decision 5).
+func (h *Handler) HandleRefreshTopology(c *gin.Context) {
+	drID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || drID <= 0 {
+		Fail(c, http.StatusBadRequest, "invalid delivery request id")
+		return
+	}
+	dr, err := h.svc.RefreshDrTopology(c.Request.Context(), uint(drID), service.UserID(c))
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
 	OK(c, dr)
+}
+
+// HandleGetDrDrift returns the informational drift report comparing a
+// non-terminal DR's stored resolved topology against the current revision and
+// live environment of its bound topology (RFC 032 P2 Decision 7).
+func (h *Handler) HandleGetDrDrift(c *gin.Context) {
+	drID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || drID <= 0 {
+		Fail(c, http.StatusBadRequest, "invalid delivery request id")
+		return
+	}
+	report, err := h.svc.GetDrDrift(c.Request.Context(), uint(drID))
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	OK(c, report)
 }
 
 // List all DeliveryRequests
@@ -138,6 +208,7 @@ func (h *Handler) GetAllDr(c *gin.Context) {
 
 	var drList []db.DeliveryRequest
 	if err := query.
+		Omit("resolved_topology").
 		Offset((page - 1) * pageSize).
 		Limit(pageSize).
 		Find(&drList).Error; err != nil {
@@ -188,7 +259,7 @@ func (h *Handler) GetDeliveryRequest(c *gin.Context) {
 	}
 	dr, err := h.svc.QueryDrWithAssociations(uint(drID))
 	if err != nil {
-		Fail(c, http.StatusInternalServerError, err.Error())
+		FailErr(c, err)
 		return
 	}
 	OK(c, dr)
@@ -211,6 +282,43 @@ func (h *Handler) DeleteDr(c *gin.Context) {
 		return
 	}
 	OK(c, id)
+}
+
+// CheckDeliveryRequestRules validates candidate ops against the delivery request's
+// bound DeliveryRule and resolved topology targets (POST /api/v1/deliveryRequest/ruleCheck).
+func (h *Handler) CheckDeliveryRequestRules(c *gin.Context) {
+	var req OpsRequest
+	if err := c.ShouldBindBodyWithJSON(&req); err != nil {
+		Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.DeliveryRequestID == 0 {
+		Fail(c, http.StatusBadRequest, "missing deliveryRequestID")
+		return
+	}
+	dr, err := h.svc.QueryDrWithAssociations(req.DeliveryRequestID)
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	rule, err := h.svc.GetDeliveryRuleWithAcc(dr.DeliveryRuleID)
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	targetTenants, err := h.svc.ResolvedTopologyTenants(c.Request.Context(), dr.ResolvedTopology, false)
+	if err != nil {
+		FailErr(c, err)
+		return
+	}
+	for i := range req.Ops {
+		op := &req.Ops[i]
+		if err := h.svc.DeliveryRuleCheck(c.Request.Context(), op, &rule, targetTenants); err != nil {
+			Fail(c, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	OK(c, "delivery rule check passed")
 }
 
 // checkJIRA validates JIRA link format
@@ -352,7 +460,7 @@ func (h *Handler) HandleDeleteOps(c *gin.Context) {
 		return
 	}
 	if err := h.svc.DeleteTenantOps(req.DeliveryRequestID, req.OpIds); err != nil {
-		Fail(c, http.StatusInternalServerError, err.Error())
+		FailErr(c, err)
 		return
 	}
 	OK(c, req.OpIds)
@@ -388,7 +496,7 @@ func (h *Handler) HandleInsertOps(c *gin.Context) {
 	var ops []db.ArtifactTenantOperation
 	ops, err := h.svc.InsertTenantOps(c.Request.Context(), req.DeliveryRequestID, req.Ops, user)
 	if err != nil {
-		Fail(c, http.StatusInternalServerError, err.Error())
+		FailErr(c, err)
 		return
 	}
 	OK(c, ops)
@@ -403,7 +511,7 @@ func (h *Handler) HandleUpdateOps(c *gin.Context) {
 	user := service.UserID(c)
 	result, err := h.svc.UpdateTenantOps(req.DeliveryRequestID, req.Ops, user)
 	if err != nil {
-		Fail(c, http.StatusInternalServerError, err.Error())
+		FailErr(c, err)
 		return
 	}
 	OK(c, result)
@@ -448,14 +556,14 @@ func (h *Handler) HandleCancelDr(c *gin.Context) {
 //	}
 //
 // Preconditions (hard-blocked, 400):
-//   - tenant.LifecycleState == ready
-//   - tenant.TmsNodeRegistrationStatus == ready
+//   - tenant.IsTmsReady() == true (TmsExtensionState == bootstrapped)
 //
 // DB loading, CAS catalog resolution, ContentResource grouping, and TR write-back
 // are all handled by the service layer.
 func (h *Handler) HandleGenTR(ctx *gin.Context) {
-	tenantID, ok := parseTenantID(ctx)
-	if !ok {
+	name := ctx.Param("name")
+	if name == "" {
+		Fail(ctx, http.StatusBadRequest, "tenant name is required")
 		return
 	}
 
@@ -472,9 +580,31 @@ func (h *Handler) HandleGenTR(ctx *gin.Context) {
 		return
 	}
 
-	succeeded, failed, fatalErr := h.svc.GenerateTransportRequest(context.WithoutCancel(ctx.Request.Context()), tenantID, body.DeliveryRequestID, body.ArtifactOperationIDs)
+	// Reject TR generation on missing, approved (frozen), or non-draft (e.g. CANCELED)
+	// DRs (P2 Decision 6). Per-DR op isolation is enforced inside GenerateTransportRequest.
+	var dr db.DeliveryRequest
+	if err := h.db.WithContext(ctx.Request.Context()).
+		Select("id", "approved_at", "aggregate_status").
+		First(&dr, body.DeliveryRequestID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			FailErr(ctx, fmt.Errorf("%w: id %d", service.ErrDrNotFound, body.DeliveryRequestID))
+			return
+		}
+		Fail(ctx, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if dr.ApprovedAt != nil {
+		FailErr(ctx, service.ErrDrFrozen)
+		return
+	}
+	if dr.AggregateStatus != lifecycle.AggPending && dr.AggregateStatus != lifecycle.AggWaitingApprove {
+		FailErr(ctx, fmt.Errorf("%w: status is %s", service.ErrDrNotMutable, dr.AggregateStatus))
+		return
+	}
+
+	succeeded, failed, fatalErr := h.svc.GenerateTransportRequest(context.WithoutCancel(ctx.Request.Context()), name, body.DeliveryRequestID, body.ArtifactOperationIDs)
 	if fatalErr != nil {
-		Fail(ctx, http.StatusInternalServerError, fatalErr.Error())
+		FailErr(ctx, fatalErr)
 		return
 	}
 
