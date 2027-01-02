@@ -13,7 +13,7 @@ import (
 	"github.com/gobwas/glob"
 )
 
-func (s *Service) DeliveryRuleCheck(ctx context.Context, op *db.ArtifactTenantOperation, rule *db.DeliveryRule) error {
+func (s *Service) DeliveryRuleCheck(ctx context.Context, op *db.ArtifactTenantOperation, rule *db.DeliveryRule, targetTenants []db.CpiTenant) error {
 	// First priority: reject draft (Active) versions
 	if err := checkDraftVersion(op); err != nil {
 		return err
@@ -22,12 +22,13 @@ func (s *Service) DeliveryRuleCheck(ctx context.Context, op *db.ArtifactTenantOp
 	if err := checkVersionPattern(op, rule); err != nil {
 		return err
 	}
-	// Third: version downgrade check per target tenant
-	for _, tenant := range rule.IncludedTenants {
+	// Third: version downgrade check per target tenant in the execution plan
+	for i := range targetTenants {
+		tenant := &targetTenants[i]
 		if op.TenantID == tenant.ID {
 			continue
 		}
-		if err := s.checkVersionDowngradeInTenant(ctx, op, &tenant); err != nil {
+		if err := s.checkVersionDowngradeInTenant(ctx, op, tenant); err != nil {
 			return err
 		}
 	}
@@ -81,7 +82,7 @@ func checkVersionPattern(op *db.ArtifactTenantOperation, rule *db.DeliveryRule) 
 }
 
 func (s *Service) checkVersionDowngradeInTenant(ctx context.Context, op *db.ArtifactTenantOperation, targetTenant *db.CpiTenant) error {
-	cli, err := s.CPI(ctx, targetTenant.PirApiDestinationName)
+	cli, err := s.CPI.Get(ctx, targetTenant.ID)
 	if err != nil {
 		return err
 	}
@@ -197,7 +198,7 @@ func (s *Service) TrExist(ctx context.Context, op *db.ArtifactTenantOperation, s
 	if trNumber == "" {
 		return false, fmt.Errorf("artifact %s has empty transport request number", op.ArtifactTechID)
 	}
-	tmsClient, err := s.TmsSvc(ctx)
+	tmsClient, _, err := s.TMS.Get(ctx)
 	if err != nil {
 		return false, fmt.Errorf("error resolving TMS client: %w", err)
 	}
@@ -212,6 +213,9 @@ func (s *Service) TrExist(ctx context.Context, op *db.ArtifactTenantOperation, s
 		return false, fmt.Errorf("artifact %s has transport request number %s not from source tenant node %s", op.ArtifactTechID, trNumber, sourceTenant.TmsSourceNodeName)
 	}
 	// check Content Field, should match techID, Version, Type
+	if len(trV1.Content) == 0 {
+		return false, fmt.Errorf("artifact %s, trNumber %s: transport request has no content", op.ArtifactTechID, trNumber)
+	}
 	index := -1
 	for i, md := range trV1.Content[0].Metadata {
 		// NOTE: tms response use Name, not tech ID

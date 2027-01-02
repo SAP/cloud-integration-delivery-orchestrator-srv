@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"strings"
 	"sync"
 	"time"
 
@@ -88,15 +89,15 @@ func (s *StateStore) cleanupLoop() {
 
 // OAuthHandler provides Gin handlers for the OAuth2 Authorization Code Flow.
 type OAuthHandler struct {
-	config    *OAuthConfig
+	config    *XsuaaConfig
 	oauth2Cfg *oauth2.Config
 	sessions  *SessionStore
 	states    *StateStore
 	logger    *zap.SugaredLogger
 }
 
-// NewOAuthHandler constructs an OAuthHandler wired to the given OAuthConfig and SessionStore.
-func NewOAuthHandler(cfg *OAuthConfig, sessions *SessionStore, logger *zap.SugaredLogger) *OAuthHandler {
+// NewOAuthHandler constructs an OAuthHandler wired to the given XsuaaConfig and SessionStore.
+func NewOAuthHandler(cfg *XsuaaConfig, sessions *SessionStore, logger *zap.SugaredLogger) *OAuthHandler {
 	oauth2Cfg := &oauth2.Config{
 		ClientID:     cfg.ClientID,
 		ClientSecret: cfg.ClientSecret,
@@ -129,14 +130,20 @@ func buildCallbackURL(c *gin.Context) string {
 	return scheme + "://" + c.Request.Host + "/login/callback"
 }
 
+// sanitizeRedirectURI restricts post-login redirects to relative application paths
+// to prevent open-redirect abuse (e.g. //evil.example or https://evil.example).
+func sanitizeRedirectURI(raw string) string {
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.Contains(raw, "\\") {
+		return "/"
+	}
+	return raw
+}
+
 // LoginHandler handles GET /auth/login.
 // It reads an optional `redirect` query param (default "/"), generates a CSRF state,
 // and redirects the browser to the XSUAA authorization endpoint.
 func (h *OAuthHandler) LoginHandler(c *gin.Context) {
-	redirectURI := c.Query("redirect")
-	if redirectURI == "" {
-		redirectURI = "/"
-	}
+	redirectURI := sanitizeRedirectURI(c.Query("redirect"))
 
 	state := h.states.Generate(redirectURI)
 	callbackURL := buildCallbackURL(c)
@@ -188,8 +195,5 @@ func (h *OAuthHandler) CallbackHandler(c *gin.Context) {
 	cookieValue := h.sessions.Create(data)
 	h.sessions.SetCookie(c, cookieValue)
 
-	if originalURI == "" {
-		originalURI = "/"
-	}
-	c.Redirect(302, originalURI)
+	c.Redirect(302, sanitizeRedirectURI(originalURI))
 }

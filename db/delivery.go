@@ -29,6 +29,16 @@ type DeliveryRequest struct {
 	DeliveryRuleID uint
 	DeliveryRule   DeliveryRule `gorm:"foreignKey:DeliveryRuleID"`
 
+	// ResolvedTopology is the concrete topology resolved against the
+	// environment (draft before approval, frozen on approval; RFC 032 D20,
+	// P2 Decision 2). Nil only for historical DRs created before cutover.
+	ResolvedTopology *ResolvedTopology `gorm:"serializer:json" json:"resolvedTopology,omitempty"`
+
+	// ContentSeq tracks the version of user-decided DR content (artifact edits
+	// and topology refreshes; RFC 032 D29, P2 Decision 6). Approval must carry
+	// the sequence number the approver reviewed.
+	ContentSeq int `gorm:"not null;default:0" json:"contentSeq"`
+
 	Conditions []Condition `gorm:"foreignKey:DeliveryRequestID"`
 
 	// Optional FK to VersionCompareSnapshot — set when DR is auto-created from version compare mismatch.
@@ -110,26 +120,22 @@ type BatchJob struct {
 
 type DeliveryRule struct {
 	gorm.Model
-	// Name is globally unique among active (non-soft-deleted) rules.
+	// Name is globally unique among active (non-soft-deleted) rules and immutable
+	// after creation (RFC 032 P7 Decision 1).
 	// The partial unique index excludes soft-deleted rows so a name can be reused after deletion.
-	Name           string `gorm:"uniqueIndex:ux_delivery_rules_name,where:deleted_at IS NULL"`
+	Name           string            `gorm:"uniqueIndex:ux_delivery_rules_name,where:deleted_at IS NULL"`
+	Revision       int               `gorm:"not null;default:1"`
+	Labels         map[string]string `gorm:"serializer:json"`
 	VersionPattern string
 
-	// Associations to CpiTenant
-	IncludedTenants []CpiTenant `gorm:"many2many:included_tenants"` // included CPI tenants
-	ExcludedTenants []CpiTenant `gorm:"many2many:excluded_tenants"` // excluded CPI tenants
+	SkipApprove bool // enable skip approval, directly process delivery
+	RequireJira bool // require jira link when creating delivery request
 
-	TargetNodes  []TransportNode  `gorm:"serializer:json"`
-	TargetRoutes []TransportRoute `gorm:"serializer:json"`
-
-	SourceTenantID uint
-	SourceTenant   CpiTenant `gorm:"foreignKey:SourceTenantID"`
-	SkipApprove    bool      // enable skip approval, directly process delivery
-	RequireJira    bool      // require jira link when creating delivery request
-
-	Active    bool
-	CreatedBy string
-	UpdatedBy string
+	Active     bool
+	TopologyID *uint             `gorm:"index"`
+	Topology   *DeliveryTopology `gorm:"foreignKey:TopologyID"`
+	CreatedBy  string
+	UpdatedBy  string
 }
 
 type UserInfo struct {

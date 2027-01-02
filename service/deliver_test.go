@@ -9,6 +9,7 @@ import (
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 )
 
@@ -133,7 +134,7 @@ func TestBatchImportTenantOps_PrecheckAggregatesErrors(t *testing.T) {
 		ImportState:            lifecycle.ImportQueued,
 	})
 
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		return &mockCPIClientWithDesignTime{
 			artifactVersions: map[string]string{
 				"artifact-downgrade": "2.0.0",
@@ -199,7 +200,7 @@ func TestBatchImportTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		ImportState:            lifecycle.ImportQueued,
 	})
 
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		return &mockCPIClientWithDesignTime{
 			artifactVersions: map[string]string{
 				"artifact-downgrade": "2.0.0", // target has higher version → downgrade error
@@ -225,7 +226,8 @@ func TestBatchImportTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		t.Fatalf("expected skip error to mention op #%d, got: %s", opDowngrade.ID, err.Error())
 	}
 
-	// Verify: valid op moved to InProgress
+	// Verify: valid op moved to InProgress and the async import goroutine finishes
+	// recording its success condition before cleanup deletes the DR.
 	waitFor(t, "valid op imported", func() error {
 		var validOp db.ArtifactTenantOperation
 		if err := testDB.First(&validOp, opValid.ID).Error; err != nil {
@@ -233,6 +235,15 @@ func TestBatchImportTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		}
 		if validOp.ImportState != lifecycle.ImportInProgress {
 			return fmt.Errorf("valid op state = %s, want InProgress", validOp.ImportState)
+		}
+		var successCount int64
+		if err := testDB.Model(&db.Condition{}).
+			Where("delivery_request_id = ? AND state = ?", fx.dr.ID, lifecycle.CondSuccess).
+			Count(&successCount).Error; err != nil {
+			return err
+		}
+		if successCount == 0 {
+			return errors.New("waiting for async import success condition")
 		}
 		return nil
 	})
@@ -268,7 +279,7 @@ func TestBatchImportTenantOps_AsyncFailureRollsBackStateAndRecordsCondition(t *t
 		ImportState:            lifecycle.ImportQueued,
 	})
 
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		return &mockCPIClientWithDesignTime{
 			artifactVersions: map[string]string{
 				"artifact-import": "1.0.0",
@@ -338,7 +349,7 @@ func TestBatchDeployTenantOps_PrecheckAggregatesErrorsAndSkipsDisabled(t *testin
 		DeployState:       lifecycle.DeployNotStarted,
 	})
 
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		return &mockRuntimeCPI{}, nil
 	})
 
@@ -396,7 +407,7 @@ func TestBatchDeployTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		DeployState:       lifecycle.DeployQueued,
 	})
 
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		return &mockRuntimeCPI{}, nil
 	})
 
@@ -414,7 +425,8 @@ func TestBatchDeployTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		t.Fatalf("expected skip error to mention op #%d, got: %s", opWrongTenant.ID, err.Error())
 	}
 
-	// Verify: valid op moved to DeployInProgress
+	// Verify: valid op moved to DeployInProgress and the async deploy goroutine
+	// finishes recording its success condition before cleanup deletes the DR.
 	waitFor(t, "valid op deployed", func() error {
 		var validOp db.ArtifactTenantOperation
 		if err := testDB.First(&validOp, opValid.ID).Error; err != nil {
@@ -422,6 +434,15 @@ func TestBatchDeployTenantOps_PartialSkipProceedsWithValidOps(t *testing.T) {
 		}
 		if validOp.DeployState != lifecycle.DeployInProgress {
 			return fmt.Errorf("valid op state = %s, want DeployInProgress", validOp.DeployState)
+		}
+		var successCount int64
+		if err := testDB.Model(&db.Condition{}).
+			Where("delivery_request_id = ? AND state = ?", fx.dr.ID, lifecycle.CondSuccess).
+			Count(&successCount).Error; err != nil {
+			return err
+		}
+		if successCount == 0 {
+			return errors.New("waiting for async deploy success condition")
 		}
 		return nil
 	})
@@ -463,7 +484,7 @@ func TestBatchDeployTenantOps_AsyncPartialFailureRecordsConditions(t *testing.T)
 		DeployState:       lifecycle.DeployQueued,
 	})
 
-	svc := newTestService(func(ctx context.Context, tenant string) (IntegrationService, error) {
+	svc := newTestService(func(ctx context.Context, tenantID uint) (cpi.IntegrationService, error) {
 		return &mockRuntimeCPI{
 			deployErrs: map[string]error{
 				"artifact-fail": errors.New("deploy failed"),

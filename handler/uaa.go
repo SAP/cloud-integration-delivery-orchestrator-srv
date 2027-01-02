@@ -1,7 +1,7 @@
 package handler
 
 import (
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/auth"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 	"strings"
 
@@ -42,15 +42,24 @@ func (h *Handler) GetCurrentUserScopes(c *gin.Context) {
 		Fail(c, 403, "no authentication claims found")
 		return
 	}
-	uaaClaims := claims.(db.UaaClaims)
+	uaaClaims, ok := claims.(auth.UaaClaims)
+	if !ok {
+		Fail(c, 403, "no authentication claims found")
+		return
+	}
 
-	// Strip xsappname prefix (e.g. "cpi-delivery!t14446.DeliveryRequest.Read" → "DeliveryRequest.Read")
+	if h.xsAppName == "" {
+		Fail(c, 500, "application scope prefix is not configured")
+		return
+	}
+
+	// Strip the bound xsappname prefix (e.g. "<app-name>!t<id>.DeliveryRequest.Read" → "DeliveryRequest.Read")
+	// and ignore scopes belonging to other applications.
 	scopes := make([]string, 0, len(uaaClaims.Scope))
+	prefix := h.xsAppName + "."
 	for _, s := range uaaClaims.Scope {
-		if idx := strings.Index(s, "."); idx != -1 {
-			scopes = append(scopes, s[idx+1:])
-		} else {
-			scopes = append(scopes, s)
+		if stripped, ok := strings.CutPrefix(s, prefix); ok {
+			scopes = append(scopes, stripped)
 		}
 	}
 

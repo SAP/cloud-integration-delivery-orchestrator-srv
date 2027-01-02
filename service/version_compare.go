@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -11,11 +12,32 @@ import (
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/topology"
 
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 )
+
+var (
+	ErrVersionCompareSnapshotNotFound = errcode.NewNotFound("SNAPSHOT_NOT_FOUND", "version compare snapshot not found")
+	ErrVersionCompareSnapshotStale    = errcode.NewConflict("SNAPSHOT_STALE", "snapshot data has changed since preview (completedAt mismatch)")
+	ErrVersionCompareNoMismatches     = errcode.NewConflict("NO_MISMATCHES", "no design-time mismatches found in snapshot")
+)
+
+// MismatchDRValidationError reports a 400 validation failure in
+// CreateDRFromMismatch along with the partial CreateDRFromMismatchSummary.
+type MismatchDRValidationError struct {
+	Message string
+	Summary CreateDRFromMismatchSummary
+}
+
+func (e *MismatchDRValidationError) Error() string { return e.Message }
+
+func (e *MismatchDRValidationError) APIStatus() errcode.Status {
+	return errcode.Status{Kind: errcode.KindInvalid, Code: errcode.InvalidInput, Details: e.Summary}
+}
 
 // versionCompareCooldown is the minimum interval between triggers for the same rule.
 const versionCompareCooldown = 5 * time.Minute
@@ -34,29 +56,118 @@ type TriggerResult struct {
 	Status consts.TriggerStatus `json:"status"`
 }
 
+type versionCompareScope struct {
+	source       db.CpiTenant
+	allTenants   []db.CpiTenant
+	tenantStages map[uint]string
+}
+
+// versionCompareScopeFromDef resolves the Version Compare tenant scope for a
+// topology definition (RFC 032 P2 Decision 8): matched tenants from
+// Resolution.Membership (before readiness/TMS filtering), filtered to onboarded
+// tenants only, ordered by stage (source first).
+func versionCompareScopeFromDef(def topology.Definition, env topology.Env, tenantsByID map[uint]db.CpiTenant) (versionCompareScope, error) {
+	res := topology.Resolve(def, env, topology.Origin{})
+	if res.Resolved == nil {
+		return versionCompareScope{}, fmt.Errorf("topology %q has structural errors", def.Name)
+	}
+	stageTenants := make(map[string][]db.CpiTenant, len(res.Resolved.Stages))
+	for tid, stages := range res.Membership {
+		t, ok := tenantsByID[tid]
+		if !ok || !t.IsOnboarded() {
+			continue
+		}
+		for _, stName := range stages {
+			stageTenants[stName] = append(stageTenants[stName], t)
+		}
+	}
+	for stName := range stageTenants {
+		sort.Slice(stageTenants[stName], func(i, j int) bool {
+			return stageTenants[stName][i].Name < stageTenants[stName][j].Name
+		})
+	}
+
+	var scope versionCompareScope
+	scope.tenantStages = make(map[uint]string)
+	seen := make(map[uint]bool)
+
+	for _, st := range res.Resolved.Stages {
+		if st.Role != db.RoleSource {
+			continue
+		}
+		if members := stageTenants[st.Name]; len(members) > 0 {
+			scope.source = members[0]
+			scope.allTenants = append(scope.allTenants, scope.source)
+			scope.tenantStages[scope.source.ID] = st.Name
+			seen[scope.source.ID] = true
+		}
+		break
+	}
+	if scope.source.ID == 0 {
+		return versionCompareScope{}, errcode.NewInvalid("SOURCE_TENANT_UNAVAILABLE", fmt.Sprintf("topology %q source tenant is missing or not onboarded", def.Name))
+	}
+
+	for _, st := range res.Resolved.Stages {
+		if st.Role == db.RoleSource {
+			continue
+		}
+		for _, t := range stageTenants[st.Name] {
+			if seen[t.ID] {
+				continue
+			}
+			seen[t.ID] = true
+			scope.allTenants = append(scope.allTenants, t)
+			scope.tenantStages[t.ID] = st.Name
+		}
+	}
+	return scope, nil
+}
+
+func (s *Service) resolveVersionCompareScope(ctx context.Context, rule *db.DeliveryRule) (versionCompareScope, error) {
+	if rule == nil || rule.TopologyID == nil || *rule.TopologyID == 0 {
+		return versionCompareScope{}, ErrRuleNoTopology
+	}
+	cur, err := s.loadCurrentTopology(ctx, "id = ?", *rule.TopologyID)
+	if err != nil {
+		if errors.Is(err, ErrTopologyNotFound) {
+			return versionCompareScope{}, fmt.Errorf("%w: %w", ErrBoundTopologyDeleted, err)
+		}
+		return versionCompareScope{}, err
+	}
+	var tenants []db.CpiTenant
+	if err := s.DB.WithContext(ctx).Find(&tenants).Error; err != nil {
+		return versionCompareScope{}, err
+	}
+	env := topology.Env{Tenants: make(map[uint]topology.TenantInfo, len(tenants))}
+	byID := make(map[uint]db.CpiTenant, len(tenants))
+	for i := range tenants {
+		env.Tenants[tenants[i].ID] = tenantInfo(&tenants[i])
+		byID[tenants[i].ID] = tenants[i]
+	}
+	return versionCompareScopeFromDef(cur.Revision.Definition, env, byID)
+}
+
 // TriggerVersionCompare starts an asynchronous version snapshot collection for a Delivery Rule.
 //
 // Flow:
-//  1. Load DeliveryRule with SourceTenant + IncludedTenants.
+//  1. Load DeliveryRule and resolve its bound topology's onboarded tenant scope.
 //  2. Rate-limit check: if a completed snapshot exists within cooldown, return rate_limited.
 //  3. Atomic DB upsert: set status="running". If already running -> conflict.
 //  4. Launch background goroutine (context.Background()) to collect snapshots.
 //  5. Return immediately with trigger status.
 func (s *Service) TriggerVersionCompare(ruleID uint, triggeredBy string) (TriggerResult, error) {
-	// 1. Load rule with associations
+	// 1. Load rule and resolve topology scope
 	var rule db.DeliveryRule
-	if err := s.DB.
-		Preload("SourceTenant").
-		Preload("IncludedTenants").
-		First(&rule, ruleID).Error; err != nil {
+	if err := s.DB.First(&rule, ruleID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return TriggerResult{}, fmt.Errorf("delivery rule %d not found", ruleID)
+			return TriggerResult{}, fmt.Errorf("%w: %d", ErrDeliveryRuleNotFound, ruleID)
 		}
 		return TriggerResult{}, fmt.Errorf("failed to load delivery rule %d: %w", ruleID, err)
 	}
 
-	if rule.SourceTenantID == 0 {
-		return TriggerResult{}, fmt.Errorf("delivery rule %d has no source tenant configured", ruleID)
+	scope, err := s.resolveVersionCompareScope(context.Background(), &rule)
+	if err != nil {
+		return TriggerResult{}, err
 	}
 
 	// 2. Rate-limit check
@@ -105,7 +216,7 @@ func (s *Service) TriggerVersionCompare(ruleID uint, triggeredBy string) (Trigge
 	}
 
 	// 4. Launch background goroutine
-	go s.collectVersionSnapshot(rule)
+	go s.collectVersionSnapshot(rule, scope)
 
 	// 5. Return immediately
 	return TriggerResult{Status: consts.TriggerStatusRunning}, nil
@@ -113,7 +224,7 @@ func (s *Service) TriggerVersionCompare(ruleID uint, triggeredBy string) (Trigge
 
 // collectVersionSnapshot is the background worker that fetches all artifact versions
 // across all tenants and stores the result in the DB.
-func (s *Service) collectVersionSnapshot(rule db.DeliveryRule) {
+func (s *Service) collectVersionSnapshot(rule db.DeliveryRule, scope versionCompareScope) {
 	ctx := context.Background()
 
 	completeWithError := func(errMsg string) {
@@ -129,8 +240,8 @@ func (s *Service) collectVersionSnapshot(rule db.DeliveryRule) {
 	}
 
 	// Get CPI client for source tenant and fetch package list via PIR
-	sourceTenant := rule.SourceTenant
-	sourceCPI, err := s.CPI(ctx, sourceTenant.PirApiDestinationName)
+	sourceTenant := scope.source
+	sourceCPI, err := s.CPI.Get(ctx, sourceTenant.ID)
 	if err != nil {
 		completeWithError(fmt.Sprintf("failed to get source tenant CPI client: %s", err))
 		return
@@ -152,18 +263,10 @@ func (s *Service) collectVersionSnapshot(rule db.DeliveryRule) {
 		packages = filtered
 	}
 
-	// Build tenant list: source + included tenants (excluding source to avoid duplication)
-	allTenants := make([]db.CpiTenant, 0, len(rule.IncludedTenants))
-	allTenants = append(allTenants, rule.SourceTenant)
-	for _, t := range rule.IncludedTenants {
-		if t.ID != rule.SourceTenantID {
-			allTenants = append(allTenants, t)
-		}
-	}
-
+	allTenants := scope.allTenants
 	comparedTenantIDs := make([]uint, 0, len(allTenants)-1)
 	for _, t := range allTenants {
-		if t.ID != rule.SourceTenantID {
+		if t.ID != sourceTenant.ID {
 			comparedTenantIDs = append(comparedTenantIDs, t.ID)
 		}
 	}
@@ -176,8 +279,9 @@ func (s *Service) collectVersionSnapshot(rule db.DeliveryRule) {
 
 	// Assemble final snapshot data
 	snapshotData := db.SnapshotData{
-		SourceTenantID:  rule.SourceTenantID,
+		SourceTenantID:  sourceTenant.ID,
 		ComparedTenants: comparedTenantIDs,
+		TenantStages:    scope.tenantStages,
 		Packages:        pkgSnapshots,
 	}
 
@@ -205,7 +309,7 @@ func (s *Service) fetchRuntimeIndex(ctx context.Context, tenants []db.CpiTenant)
 	for _, tenant := range tenants {
 		tenant := tenant // capture loop variable
 		rtGroup.Go(func() error {
-			client, err := s.CPI(rtCtx, tenant.PirApiDestinationName)
+			client, err := s.CPI.Get(rtCtx, tenant.ID)
 			if err != nil {
 				s.L(ctx).Warnw("failed to get CPI client", "component", "version_compare", "tenant", tenant.PirApiDestinationName, "tenant_id", tenant.ID, "error", err)
 				// Store empty map, don't fail entire operation
@@ -286,7 +390,7 @@ func (s *Service) collectPackageSnapshot(
 	for i, tenant := range tenants {
 		i, tenant := i, tenant
 		g.Go(func() error {
-			cpiClient, err := s.CPI(gctx, tenant.PirApiDestinationName)
+			cpiClient, err := s.CPI.Get(gctx, tenant.ID)
 			if err != nil {
 				results[i] = tenantArtifacts{tenantID: tenant.ID, err: err}
 				return nil // error tolerance: don't fail entire group
@@ -382,6 +486,7 @@ type VersionCompareTenantInfo struct {
 	ID       uint   `json:"id"`
 	Name     string `json:"name"`
 	IsSource bool   `json:"isSource"`
+	Stage    string `json:"stage,omitempty"`
 }
 
 // VersionComparePackage is a package in the query response with computed match info.
@@ -467,6 +572,7 @@ func buildVersionCompareResponse(data db.SnapshotData, tenants []db.CpiTenant, s
 				ID:       t.ID,
 				Name:     t.Name,
 				IsSource: t.ID == sourceTenantID,
+				Stage:    data.TenantStages[t.ID],
 			})
 		}
 	}
@@ -589,7 +695,7 @@ func (s *Service) AdhocVersionCompare(ctx context.Context, tenantIDs []uint) (*V
 	sourceTenantID := tenants[0].ID
 
 	// 3. Get source CPI client and fetch package list via PIR
-	sourceCPI, err := s.CPI(ctx, tenants[0].PirApiDestinationName)
+	sourceCPI, err := s.CPI.Get(ctx, tenants[0].ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get source CPI client: %w", err)
 	}
@@ -645,14 +751,32 @@ type VersionCompareSummaryItem struct {
 
 // GetVersionCompareSummary returns snapshot summaries for all delivery rules (for the card list).
 func (s *Service) GetVersionCompareSummary() ([]VersionCompareSummaryItem, error) {
-	// Load all delivery rules with source tenant
+	ctx := context.Background()
 	var rules []db.DeliveryRule
 	if err := s.DB.
-		Preload("SourceTenant").
-		Preload("IncludedTenants").
 		Where(&db.DeliveryRule{Active: true}).
 		Find(&rules).Error; err != nil {
 		return nil, fmt.Errorf("failed to load delivery rules: %w", err)
+	}
+
+	// Load current topologies and tenants once to resolve each rule's scope.
+	curTopos, err := s.currentTopologies(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load topologies: %w", err)
+	}
+	topoDefs := make(map[uint]topology.Definition, len(curTopos))
+	for _, c := range curTopos {
+		topoDefs[c.Topology.ID] = c.Revision.Definition
+	}
+	var allTenants []db.CpiTenant
+	if err := s.DB.WithContext(ctx).Find(&allTenants).Error; err != nil {
+		return nil, fmt.Errorf("failed to load tenants: %w", err)
+	}
+	env := topology.Env{Tenants: make(map[uint]topology.TenantInfo, len(allTenants))}
+	tenantsByID := make(map[uint]db.CpiTenant, len(allTenants))
+	for i := range allTenants {
+		env.Tenants[allTenants[i].ID] = tenantInfo(&allTenants[i])
+		tenantsByID[allTenants[i].ID] = allTenants[i]
 	}
 
 	// Load all snapshots
@@ -670,8 +794,14 @@ func (s *Service) GetVersionCompareSummary() ([]VersionCompareSummaryItem, error
 		item := VersionCompareSummaryItem{
 			DeliveryRuleID:   rule.ID,
 			DeliveryRuleName: rule.Name,
-			SourceTenantName: rule.SourceTenant.Name,
-			TenantCount:      len(rule.IncludedTenants),
+		}
+		if rule.TopologyID != nil {
+			if def, ok := topoDefs[*rule.TopologyID]; ok {
+				if scope, err := versionCompareScopeFromDef(def, env, tenantsByID); err == nil {
+					item.SourceTenantName = scope.source.Name
+					item.TenantCount = len(scope.allTenants)
+				}
+			}
 		}
 
 		if snap, ok := snapshotMap[rule.ID]; ok {
@@ -902,7 +1032,7 @@ func (s *Service) PreviewDRFromMismatch(ruleID uint) (PreviewDRResponse, error) 
 		Where(&db.VersionCompareSnapshot{DeliveryRuleID: ruleID, Status: consts.SnapshotStatusCompleted}).
 		First(&snapshot).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return PreviewDRResponse{}, fmt.Errorf("no completed version compare snapshot found for rule %d", ruleID)
+			return PreviewDRResponse{}, fmt.Errorf("%w: no completed version compare snapshot found for rule %d", ErrVersionCompareSnapshotNotFound, ruleID)
 		}
 		return PreviewDRResponse{}, fmt.Errorf("failed to query snapshot: %w", err)
 	}
@@ -998,7 +1128,7 @@ func (s *Service) PreviewDRFromMismatch(ruleID uint) (PreviewDRResponse, error) 
 	}
 
 	if summary.TotalMismatch == 0 {
-		return PreviewDRResponse{}, fmt.Errorf("no design-time mismatches found in snapshot")
+		return PreviewDRResponse{}, ErrVersionCompareNoMismatches
 	}
 
 	return PreviewDRResponse{
@@ -1027,30 +1157,39 @@ func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req Cre
 	if err := s.DB.
 		First(&snapshot, req.SnapshotID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return CreateDRFromMismatchResponse{}, fmt.Errorf("snapshot %d not found or not completed for rule %d", req.SnapshotID, ruleID)
+			return CreateDRFromMismatchResponse{}, fmt.Errorf("%w: snapshot %d not found or not completed for rule %d", ErrVersionCompareSnapshotNotFound, req.SnapshotID, ruleID)
 		}
 		return CreateDRFromMismatchResponse{}, fmt.Errorf("failed to query snapshot: %w", err)
 	}
 	if snapshot.DeliveryRuleID != ruleID || snapshot.Status != consts.SnapshotStatusCompleted {
-		return CreateDRFromMismatchResponse{}, fmt.Errorf("snapshot %d not found or not completed for rule %d", req.SnapshotID, ruleID)
+		return CreateDRFromMismatchResponse{}, fmt.Errorf("%w: snapshot %d not found or not completed for rule %d", ErrVersionCompareSnapshotNotFound, req.SnapshotID, ruleID)
 	}
 	if snapshot.CompletedAt == nil {
 		return CreateDRFromMismatchResponse{}, fmt.Errorf("snapshot %d has no completion timestamp", snapshot.ID)
 	}
 	// Staleness check: compare CompletedAt timestamps
 	if !snapshot.CompletedAt.Equal(req.SnapshotCompletedAt) {
-		return CreateDRFromMismatchResponse{}, fmt.Errorf("snapshot data has changed since preview (completedAt mismatch): preview saw %s, current is %s",
-			req.SnapshotCompletedAt.Format(time.RFC3339), snapshot.CompletedAt.Format(time.RFC3339))
+		return CreateDRFromMismatchResponse{}, fmt.Errorf("%w: preview saw %s, current is %s",
+			ErrVersionCompareSnapshotStale, req.SnapshotCompletedAt.Format(time.RFC3339), snapshot.CompletedAt.Format(time.RFC3339))
 	}
 
 	// 3. Validate artifactKeys non-empty
 	if len(req.ArtifactKeys) == 0 {
-		return CreateDRFromMismatchResponse{}, fmt.Errorf("artifactKeys must not be empty")
+		return CreateDRFromMismatchResponse{}, &MismatchDRValidationError{Message: "artifactKeys must not be empty"}
 	}
 
 	// 4. JIRA validation
 	if rule.RequireJira && req.JiraLink == "" {
-		return CreateDRFromMismatchResponse{}, fmt.Errorf("jira link is required for delivery rule \"%s\"", rule.Name)
+		return CreateDRFromMismatchResponse{}, &MismatchDRValidationError{Message: fmt.Sprintf("jira link is required for delivery rule %q", rule.Name)}
+	}
+
+	// 4b. Resolve rule's bound topology (shared with CreateDr, P2 Decision 4)
+	resolved, resolvedSourceTenantID, err := s.ResolveTopologyForRule(ctx, &rule)
+	if err != nil {
+		return CreateDRFromMismatchResponse{}, err
+	}
+	if resolvedSourceTenantID != snapshot.Data.SourceTenantID {
+		return CreateDRFromMismatchResponse{}, ErrSnapshotSourceMismatch
 	}
 
 	// 5. Auto-generate name if not provided
@@ -1107,7 +1246,7 @@ func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req Cre
 
 		// Build the operation struct
 		op := db.ArtifactTenantOperation{
-			TenantID:               rule.SourceTenantID,
+			TenantID:               resolvedSourceTenantID,
 			ArtifactTechID:         art.ID,
 			ArtifactVersion:        sourceVI.DesignTimeVersion,
 			ArtifactName:           art.Name,
@@ -1124,21 +1263,24 @@ func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req Cre
 
 	// 9. If no valid ops, don't create an empty DR
 	if len(validOps) == 0 {
-		return CreateDRFromMismatchResponse{
-			Summary: CreateDRFromMismatchSummary{
-				Requested: len(req.ArtifactKeys),
-				Created:   0,
-				Errors:    skipErrors,
-			},
-		}, fmt.Errorf("no artifacts passed validation checks")
+		summary := CreateDRFromMismatchSummary{
+			Requested: len(req.ArtifactKeys),
+			Created:   0,
+			Errors:    skipErrors,
+		}
+		return CreateDRFromMismatchResponse{Summary: summary}, &MismatchDRValidationError{
+			Message: "no artifacts passed validation checks",
+			Summary: summary,
+		}
 	}
 
-	// 10. Create DR with VersionCompareSnapshotID
+	// 10. Create DR with ResolvedTopology and VersionCompareSnapshotID
 	dr := db.DeliveryRequest{
 		Name:                     req.Name,
 		JiraLink:                 req.JiraLink,
 		DeliveryRuleID:           rule.ID,
-		SourceTenantID:           rule.SourceTenantID,
+		SourceTenantID:           resolvedSourceTenantID,
+		ResolvedTopology:         resolved,
 		AggregateStatus:          lifecycle.AggPending,
 		VersionCompareSnapshotID: &snapshot.ID,
 		CreatedBy:                user,
@@ -1153,15 +1295,12 @@ func (s *Service) CreateDRFromMismatch(ctx context.Context, ruleID uint, req Cre
 	if err != nil {
 		return CreateDRFromMismatchResponse{}, fmt.Errorf("failed to create artifact tenant operations: %w", err)
 	}
+	// Keep in-memory response consistent with DB content_seq incremented by InsertTenantOps (zero extra SQL).
+	dr.ContentSeq++
 
 	// 12. Build response from in-memory data — avoids a DB reload that would race with the TR generation goroutine
 	var sourceTenant db.CpiTenant
-	for _, t := range rule.IncludedTenants {
-		if t.ID == rule.SourceTenantID {
-			sourceTenant = t
-			break
-		}
-	}
+	_ = s.DB.WithContext(ctx).First(&sourceTenant, resolvedSourceTenantID).Error
 	for i := range createdOps {
 		createdOps[i].Tenant = sourceTenant
 	}

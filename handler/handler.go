@@ -6,14 +6,13 @@ import (
 	"net/url"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cf"
-	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/cpi"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	gh "github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/github"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/xsuaa"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
@@ -24,11 +23,17 @@ type Handler struct {
 	svc         *service.Service
 	db          *gorm.DB
 	logger      *zap.SugaredLogger
-	cpi         *cpi.Manager
 	xsuaa       *xsuaa.UaaClient
 	destSvc     *cf.DestinationServiceClient
 	hub         *service.WSHub
 	gitAppState *gh.StateStore
+	xsAppName   string
+}
+
+// SetXSAppName configures the bound XSUAA xsappname so scope endpoints only
+// expose scopes belonging to this application.
+func (h *Handler) SetXSAppName(xsAppName string) {
+	h.xsAppName = xsAppName
 }
 
 type StatusCount struct {
@@ -46,6 +51,11 @@ func OK(c *gin.Context, data any) {
 // OKMsg sends a 200 response with data + a toast message.
 func OKMsg(c *gin.Context, data any, message string) {
 	c.JSON(200, gin.H{"data": data, "message": message})
+}
+
+// NoContent sends a 204 No Content response (RFC 032 P7 Decision 2 DELETE contract).
+func NoContent(c *gin.Context) {
+	c.Status(http.StatusNoContent)
 }
 
 // Fail sends an error response with message.
@@ -67,6 +77,36 @@ func FailCode(c *gin.Context, status int, code, message string) {
 // FailCodeErrors sends an error response with code + message + structured error details.
 func FailCodeErrors(c *gin.Context, status int, code, message string, errors any) {
 	c.AbortWithStatusJSON(status, gin.H{"code": code, "message": message, "errors": errors})
+}
+
+// FailErr translates any error returned by the service layer into an HTTP
+// response via the errcode.APIError behavioral interface (modeled on
+// Kubernetes ErrorToAPIStatus). Unclassified errors default to 500.
+func FailErr(c *gin.Context, err error) {
+	var apiErr errcode.APIError
+	if errors.As(err, &apiErr) {
+		st := apiErr.APIStatus()
+		status := http.StatusInternalServerError
+		switch st.Kind {
+		case errcode.KindInvalid:
+			status = http.StatusBadRequest
+		case errcode.KindForbidden:
+			status = http.StatusForbidden
+		case errcode.KindNotFound:
+			status = http.StatusNotFound
+		case errcode.KindConflict:
+			status = http.StatusConflict
+		case errcode.KindUpstreamUnavailable:
+			status = http.StatusBadGateway
+		}
+		if st.Details != nil {
+			FailCodeErrors(c, status, st.Code, err.Error(), st.Details)
+		} else {
+			FailCode(c, status, st.Code, err.Error())
+		}
+		return
+	}
+	Fail(c, http.StatusInternalServerError, err.Error())
 }
 
 // RedirectSPA issues a 302 back to the SPA after a browser-facing callback,
@@ -92,19 +132,10 @@ func RedirectSPA(c *gin.Context, path, severity, message string, extra url.Value
 	c.Redirect(http.StatusFound, path+"?"+q.Encode())
 }
 
-// isUniqueViolation reports whether err is a Postgres unique-constraint
-// violation (SQLSTATE 23505). Used to translate duplicate-key errors into
-// 409 Conflict responses instead of a raw 500.
-func isUniqueViolation(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
-}
-
 func NewHandler(
 	svc *service.Service,
 	db *gorm.DB,
 	logger *zap.SugaredLogger,
-	cpiManager *cpi.Manager,
 	xsuaaClient *xsuaa.UaaClient,
 	destSvc *cf.DestinationServiceClient,
 	hub *service.WSHub,
@@ -114,7 +145,6 @@ func NewHandler(
 		svc:         svc,
 		db:          db,
 		logger:      logger,
-		cpi:         cpiManager,
 		xsuaa:       xsuaaClient,
 		destSvc:     destSvc,
 		hub:         hub,
@@ -168,41 +198,53 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 	tenantRead.Use(requireScope("CpiTenant.Read"))
 	{
 		tenantRead.GET("/cpiTenant", h.GetCpiTenants)
-		tenantRead.GET("/cpiTenant/:id", h.GetCpiTenant)
-		tenantRead.GET("/cpiTenant/counts", h.CpiTenantCounts)
+		tenantRead.GET("/cpiTenant/:name", h.GetCpiTenant)
+		tenantRead.GET("/cpiTenant/:name/export", h.ExportCpiTenant)
+		tenantRead.GET("/counts/cpiTenant", h.CpiTenantCounts)
+
+		// RFC 032 P1/P7: tenant labels directory (top-level to keep /cpiTenant/:name clean)
+		tenantRead.GET("/tenantLabels", h.GetLabelUsage)
+		tenantRead.GET("/cpiTenant/:name/topologies", h.GetTenantTopologies)
 	}
 
 	// --- CpiTenant.Manage ---
 	tenantManage := v1.Group("")
 	tenantManage.Use(requireScope("CpiTenant.Manage"))
 	{
-		tenantManage.POST("/cpiTenant", h.UpsertCpiTenant)
-		tenantManage.PUT("/cpiTenant/:id/cfIdentity", h.SaveCfIdentity)
-		tenantManage.DELETE("/cpiTenant/:id", h.DeleteCpiTenant)
+		// RFC 032 P7: CpiTenant declarative write endpoints (mirroring DeliveryRule &
+		// DeliveryTopology). Name & CF target immutability are enforced on PUT by
+		// admission (TENANT_NAME_IMMUTABLE / CF_IDENTITY_IMMUTABLE); labels are updated
+		// via standard PUT /cpiTenant/:name?baseRevision=&allowMissing=&dryRun=.
+		tenantManage.POST("/cpiTenant", h.CreateCpiTenant)
+		tenantManage.PUT("/cpiTenant/:name", h.UpdateCpiTenant)
+		tenantManage.DELETE("/cpiTenant/:name", h.DeleteCpiTenant)
 
 		// RFC 013 §09: CF org/space discovery (proxies CF API, token never persisted)
 		tenantManage.POST("/cf/token", h.ExchangeCfPasscode)
 		tenantManage.POST("/cf/orgs", h.ListCfOrgs)
 		tenantManage.POST("/cf/spaces", h.ListCfSpaces)
 
-		// RFC 013: bootstrap lifecycle endpoints
-		tenantManage.POST("/cpiTenant/:id/bootstrap/preview", h.PreviewBootstrap)
-		tenantManage.POST("/cpiTenant/:id/bootstrap/apply", h.ApplyBootstrap)
-		tenantManage.GET("/cpiTenant/:id/bootstrap/status", h.GetBootstrapStatus)
-		tenantManage.POST("/cpiTenant/:id/bootstrap/retry", h.RetryBootstrap)
-		tenantManage.POST("/cpiTenant/:id/bootstrap/reset", h.ResetBootstrap)
+		// RFC 013 / P7: bootstrap lifecycle endpoints (BASE layer only, addressed by :name)
+		tenantManage.POST("/cpiTenant/:name/bootstrap/preview", h.PreviewBootstrap)
+		tenantManage.POST("/cpiTenant/:name/bootstrap/apply", h.ApplyBootstrap)
+		tenantManage.GET("/cpiTenant/:name/bootstrap/status", h.GetBootstrapStatus)
+		tenantManage.POST("/cpiTenant/:name/bootstrap/retry", h.RetryBootstrap)
+		tenantManage.POST("/cpiTenant/:name/bootstrap/reset", h.ResetBootstrap)
 
-		// RFC 013 Phase 3: TMS Node registration (sync, independent of bootstrap)
-		tenantManage.POST("/cpiTenant/:id/tms-node/register", h.RegisterTmsNode)
-		tenantManage.GET("/cpiTenant/:id/tms-node/routes", h.GetCurrentNodeRoutes)
-		tenantManage.POST("/cpiTenant/:id/tms-node/confirm", h.ConfirmTmsRoutes)
+		// RFC 032 P0/P7: TMS extension endpoints (addressed by :name, camelCase)
+		tenantManage.GET("/cpiTenant/:name/tmsExtension", h.GetTmsExtension)
+		tenantManage.POST("/cpiTenant/:name/tmsExtension/node", h.SelectTmsNode)
+		tenantManage.GET("/cpiTenant/:name/tmsExtension/routes", h.GetTmsExtensionRoutes)
+		tenantManage.POST("/cpiTenant/:name/tmsExtension/preview", h.PreviewTmsExtension)
+		tenantManage.POST("/cpiTenant/:name/tmsExtension/apply", h.ApplyTmsExtension)
+		tenantManage.POST("/cpiTenant/:name/tmsExtension/reset", h.ResetTmsExtension)
 
 		// RFC 013: central TMS context (admin-level, single record per v1 deployment)
 		tenantManage.GET("/centralTmsContext", h.GetCentralTmsContext)
 		tenantManage.PUT("/centralTmsContext", h.UpsertCentralTmsContext)
 
-		// RFC 013 Phase 4: CAS-based TR generation
-		tenantManage.POST("/cpiTenant/:id/generateTR", h.HandleGenTR)
+		// RFC 013 Phase 4 / P7: CAS-based TR generation (addressed by :name)
+		tenantManage.POST("/cpiTenant/:name/generateTR", h.HandleGenTR)
 	}
 
 	// --- DeliveryRule.Read ---
@@ -210,17 +252,31 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 	ruleRead.Use(requireScope("DeliveryRule.Read"))
 	{
 		ruleRead.GET("/deliveryRule", h.GetDeliveryRules)
-		ruleRead.GET("/deliveryRule/:id", h.GetDeliveryRule)
-		ruleRead.GET("/deliveryRule/counts", h.DeliveryRuleCounts)
-		ruleRead.POST("/deliveryRule/ruleCheck", h.RuleCheck)
+		ruleRead.GET("/deliveryRule/:name", h.GetDeliveryRule)
+		ruleRead.GET("/deliveryRule/:name/export", h.ExportDeliveryRule)
+		ruleRead.GET("/counts/deliveryRule", h.DeliveryRuleCounts)
+		ruleRead.POST("/deliveryRequest/ruleCheck", h.CheckDeliveryRequestRules)
+
+		// RFC 032 P1/P7: delivery topologies addressed by immutable :name
+		ruleRead.GET("/deliveryTopology", h.ListTopologies)
+		ruleRead.GET("/deliveryTopology/:name", h.GetTopology)
+		ruleRead.GET("/deliveryTopology/:name/tmsView", h.GetTopologyTmsView)
+		ruleRead.GET("/deliveryTopology/:name/revisions", h.ListTopologyRevisions)
+		ruleRead.GET("/deliveryTopology/:name/revisions/:rev", h.GetTopologyRevision)
+		ruleRead.GET("/deliveryTopology/:name/export", h.ExportTopology)
 	}
 
 	// --- DeliveryRule.Manage ---
 	ruleManage := v1.Group("")
 	ruleManage.Use(requireScope("DeliveryRule.Manage"))
 	{
-		ruleManage.POST("/deliveryRule", h.UpsertDeliveryRule)
-		ruleManage.DELETE("/deliveryRule/:id", h.DeleteDeliveryRule)
+		ruleManage.POST("/deliveryRule", h.CreateDeliveryRule)
+		ruleManage.PUT("/deliveryRule/:name", h.UpdateDeliveryRule)
+		ruleManage.DELETE("/deliveryRule/:name", h.DeleteDeliveryRule)
+
+		ruleManage.POST("/deliveryTopology", h.CreateTopology)
+		ruleManage.PUT("/deliveryTopology/:name", h.UpdateTopology)
+		ruleManage.DELETE("/deliveryTopology/:name", h.DeleteTopology)
 	}
 
 	// --- DeliveryRequest.Read ---
@@ -229,6 +285,7 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 	{
 		drRead.GET("/deliveryRequest", h.GetAllDr)
 		drRead.GET("/deliveryRequest/:id", h.GetDeliveryRequest)
+		drRead.GET("/deliveryRequest/:id/drift", h.HandleGetDrDrift)
 		drRead.GET("/deliveryRequest/counts", h.DeliveryRequestCounts)
 		drRead.GET("/operations/history", h.GetOperationsHistory)
 		drRead.GET("/operations/history/filters", h.GetOperationsHistoryFilters)
@@ -256,6 +313,7 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 		drOperate.PUT("/deliveryRequest/updateOps", h.HandleUpdateOps)
 		drOperate.POST("/deliveryRequest/requestApproval", h.HandleRequestApproval)
 		drOperate.POST("/deliveryRequest/approve", h.HandleApproveDeliveryRequest)
+		drOperate.POST("/deliveryRequest/:id/refreshTopology", h.HandleRefreshTopology)
 		drOperate.POST("/deliveryRequest/cancel", h.HandleCancelDr)
 		drOperate.GET("/uaa/search/:email", h.HandleUaaUserEmailSearch)
 		drOperate.GET("/uaa/id/:id", h.HandleUaaUserIDSearch)
@@ -265,20 +323,20 @@ func (h *Handler) SetupRoutes(v1 *gin.RouterGroup, v2 *gin.RouterGroup, requireS
 	vcRead := v1.Group("")
 	vcRead.Use(requireScope("VersionCompare.Read"))
 	{
-		vcRead.GET("/deliveryRule/:id/versionCompare", h.QueryVersionCompareHandler)
+		vcRead.GET("/deliveryRule/:name/versionCompare", h.QueryVersionCompareHandler)
 		vcRead.GET("/versionCompare/summary", h.VersionCompareSummaryHandler)
 		vcRead.GET("/versionCompare/counts", h.VersionCompareCountsHandler)
 		vcRead.GET("/versionCompare/includedPackages", h.IncludedPackagesHandler)
-		vcRead.GET("/deliveryRule/:id/versionCompare/previewDR", h.HandlePreviewDRFromMismatch)
+		vcRead.GET("/deliveryRule/:name/versionCompare/previewDR", h.HandlePreviewDRFromMismatch)
 	}
 
 	// --- VersionCompare.Trigger ---
 	vcTrigger := v1.Group("")
 	vcTrigger.Use(requireScope("VersionCompare.Trigger"))
 	{
-		vcTrigger.POST("/deliveryRule/:id/versionCompare/trigger", h.TriggerVersionCompareHandler)
+		vcTrigger.POST("/deliveryRule/:name/versionCompare/trigger", h.TriggerVersionCompareHandler)
 		vcTrigger.PUT("/versionCompare/includedPackages", h.UpdateIncludedPackagesHandler)
-		vcTrigger.POST("/deliveryRule/:id/versionCompare/createDR", h.HandleCreateDRFromMismatch)
+		vcTrigger.POST("/deliveryRule/:name/versionCompare/createDR", h.HandleCreateDRFromMismatch)
 	}
 
 	// --- VersionCompare.Adhoc ---

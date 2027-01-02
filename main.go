@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
@@ -20,6 +18,7 @@ import (
 	gh "github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/github"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/notify"
 	cpiotel "github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/otel"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/tms"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/xsuaa"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/service"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/web"
@@ -42,6 +41,10 @@ func main() {
 		panic("failed to connect database: " + err.Error())
 	}
 
+	if err := db.RunDataMigrations(database); err != nil {
+		panic("failed to run data migrations: " + err.Error())
+	}
+
 	ctx := context.Background()
 
 	// --- Create Destination Service client (provider-side, TTL cache enabled) ---
@@ -56,24 +59,20 @@ func main() {
 		panic("failed to create XSUAA client: " + err.Error())
 	}
 
-	cpiManager := cpi.NewManager(resolver)
+	cpiManager := cpi.NewManager(database, resolver)
 	casManager := cas.NewManager(database, resolver)
-	tmsSvc := service.NewTmsFactory(database, resolver)
+	tmsManager := tms.NewManager(database, resolver)
 
 	// --- WebSocket Hub (always active) ---
 	hub := service.NewWSHub(env.Logger())
 
 	// --- Build service with all injected dependencies ---
 	svc := &service.Service{
-		DB:     database,
-		Logger: env.Logger(),
-		TmsSvc: tmsSvc,
-		CAS: func(ctx context.Context, tenantID uint) (service.CasService, error) {
-			return casManager.Get(ctx, tenantID)
-		},
-		CPI: func(ctx context.Context, tenant string) (service.IntegrationService, error) {
-			return cpiManager.Get(ctx, tenant)
-		},
+		DB:           database,
+		Logger:       env.Logger(),
+		TMS:          tmsManager,
+		CPI:          cpiManager,
+		CAS:          casManager,
 		GetUserEmail: xsuaa.GetUserEmail,
 		Notifier: notify.NewCompositeNotifier(
 			func() string {
@@ -94,6 +93,9 @@ func main() {
 	// Recover sync goroutines for DRs that were active before restart
 	svc.RecoverActiveSyncs()
 
+	// Recover tenants stuck in readying/bootstrapping from previous process exit
+	svc.RecoverStuckBootstraps()
+
 	// Register SyncTracker goroutine gauge for OTel metrics
 	cpiotel.RegisterSyncTrackerGauge(func() int64 {
 		return int64(svc.SyncTracker.ActiveCount())
@@ -101,16 +103,23 @@ func main() {
 
 	// --- Build handler with all injected dependencies ---
 	gitAppState := gh.NewStateStore(gh.DefaultStateTTL)
-	h := handler.NewHandler(svc, database, env.Logger(), cpiManager, xsuaaClient, resolver, hub, gitAppState)
+	h := handler.NewHandler(svc, database, env.Logger(), xsuaaClient, resolver, hub, gitAppState)
 
-	// --- OAuth2 setup ---
-	oauthCfg, err := auth.LoadOAuthConfigFromEnv()
+	// --- XSUAA OAuth2 & JWT validation setup ---
+	xsuaaCfg, err := auth.LoadXsuaaConfig(env.AppEnv())
 	if err != nil {
-		panic("failed to load OAuth config: " + err.Error())
+		panic("failed to load XSUAA config: " + err.Error())
 	}
 
+	tokenValidator, err := auth.NewTokenValidator(xsuaaCfg)
+	if err != nil {
+		panic("failed to initialize XSUAA token validator: " + err.Error())
+	}
+
+	h.SetXSAppName(xsuaaCfg.XSAppName)
+
 	sessions := auth.NewSessionStore("__cpi_sid", 12*time.Hour)
-	oauthHandler := auth.NewOAuthHandler(oauthCfg, sessions, env.Logger())
+	oauthHandler := auth.NewOAuthHandler(xsuaaCfg, sessions, env.Logger())
 
 	// --- Setup Gin router ---
 	otelShutdown := cpiotel.Init(env.AppEnv(), "cpi-delivery", env.Logger())
@@ -129,17 +138,17 @@ func main() {
 	sessionGroup := router.Group("")
 	sessionGroup.Use(auth.SessionMiddleware(sessions, "/auth/login", env.Logger()))
 	{
-		sessionGroup.GET("/user-api/currentUser", handler.HandleCurrentUser(sessions, oauthCfg.UserInfoURL()))
-		sessionGroup.GET("/logout", handler.HandleLogout(sessions, oauthCfg.LogoutURL()))
+		sessionGroup.GET("/user-api/currentUser", handler.HandleCurrentUser(sessions, xsuaaCfg.UserInfoURL()))
+		sessionGroup.GET("/logout", handler.HandleLogout(sessions, xsuaaCfg.LogoutURL()))
 	}
 
 	// --- API routes (session OR Bearer token + scope) ---
 	apiGroup := router.Group("")
-	apiGroup.Use(auth.Middleware(sessions, env.Logger()))
+	apiGroup.Use(auth.Middleware(sessions, tokenValidator, env.Logger()))
 	{
 		v1Group := apiGroup.Group("/api/v1")
 		v2Group := apiGroup.Group("/api/v2")
-		h.SetupRoutes(v1Group, v2Group, RequireScope)
+		h.SetupRoutes(v1Group, v2Group, auth.RequireScope(xsuaaCfg.XSAppName))
 	}
 
 	// --- Static files / Dev proxy ---
@@ -176,28 +185,5 @@ func main() {
 
 	if err := router.Run(":8080"); err != nil {
 		panic(err)
-	}
-}
-
-// RequireScope checks that the authenticated user has the required scope suffix.
-func RequireScope(requiredScope string) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		claims, exists := c.Get("uaa_claim")
-		if !exists {
-			c.AbortWithStatusJSON(403, gin.H{
-				"message": "No authentication claims found in request",
-			})
-			return
-		}
-		uaaClaims := claims.(db.UaaClaims)
-		for _, s := range uaaClaims.Scope {
-			if strings.HasSuffix(s, "."+requiredScope) {
-				c.Next()
-				return
-			}
-		}
-		c.AbortWithStatusJSON(403, gin.H{
-			"message": fmt.Sprintf("User '%s' does not have the required scope '%s'. Contact your administrator to assign the appropriate Role Collection.", uaaClaims.UserName, requiredScope),
-		})
 	}
 }

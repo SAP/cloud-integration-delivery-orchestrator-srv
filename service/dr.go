@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/consts"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/db"
+	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/errcode"
 	"github.com/SAP/cloud-integration-delivery-orchestrator-srv/pkg/lifecycle"
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+var ErrDeliveryRuleNotFound = errcode.NewNotFound("RULE_NOT_FOUND", "delivery rule not found")
 
 func (s *Service) CreateDeliveryRequest(dr *db.DeliveryRequest) error {
 	if err := s.DB.Create(dr).Error; err != nil {
@@ -45,12 +49,15 @@ func (s *Service) QueryDrWithAssociations(drID uint) (dr *db.DeliveryRequest, er
 	if err := s.DB.
 		Preload("SourceTenant").
 		Preload("DeliveryRule").
-		Preload("DeliveryRule.IncludedTenants").
+		Preload("DeliveryRule.Topology").
 		Preload("ArtifactTenantOperations.Tenant").
 		Preload("Conditions", func(db *gorm.DB) *gorm.DB {
 			return db.Order("created_at asc")
 		}).
 		First(&dr, drID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w: id %d", ErrDrNotFound, drID)
+		}
 		return nil, fmt.Errorf("failed to query delivery request %d: %w", drID, err)
 	}
 	return
@@ -71,211 +78,76 @@ func (s *Service) queryOpsInDrWithAcc(drID uint) (ops []db.ArtifactTenantOperati
 	return
 }
 
-// generate source tenant, included routes and nodes from included tenants
-func (s *Service) SourceAndRoute(ctx context.Context, includedTenants []db.CpiTenant) (sorceTenant *db.CpiTenant, includedRoutes []db.TransportRoute, includedNodes []db.TransportNode, err error) {
-	var transportRoutes []db.TransportRoute
-	tmsClient, err := s.TmsSvc(ctx)
-	if err != nil {
-		return
-	}
-	if transportRoutes, err = tmsClient.GetRoutes(ctx); err != nil {
-		return
-	}
-	var transportNodes []db.TransportNode
-	if transportNodes, err = tmsClient.GetNodes(ctx); err != nil {
-		return
-	}
-	nodeAll := make(map[uint]db.TransportNode) // all nodes map
-	for _, n := range transportNodes {
-		nodeAll[n.ID] = n
-	}
-
-	includedNodes = make([]db.TransportNode, 0)
-	includedRoutes = make([]db.TransportRoute, 0)
-
-	nodeIDs := make(map[uint]bool) // nodeid - tenant
-	for i := range includedTenants {
-		t := &includedTenants[i]
-		nodeIDs[t.TmsSourceNodeID] = true
-		includedNodes = append(includedNodes, nodeAll[t.TmsSourceNodeID])
-	}
-	targetNodeIDs := make(map[uint]bool) // to determine source node
-	for _, r := range transportRoutes {
-		if nodeIDs[r.SourceNodeID] && nodeIDs[r.TargetNodeID] {
-			includedRoutes = append(includedRoutes, r)
-			targetNodeIDs[r.TargetNodeID] = true
-		}
-	}
-	for i := range includedTenants {
-		t := &includedTenants[i]
-		if !targetNodeIDs[t.TmsSourceNodeID] {
-			sorceTenant = t
-			break
-		}
-	}
-
-	if sorceTenant == nil {
-		err = fmt.Errorf("could not find a starting (source) tenant among the selected tenants. Please make sure the selection begins with a source tenant and follows the transport routes")
-		return
-	}
-
-	// Connectivity check: every included tenant must be reachable from the single
-	// source via routes internal to the included set, i.e. all included tenants
-	// lie on one connected transport chain. This rejects gapped/disconnected
-	// selections (e.g. skipping an intermediate hop, or two unrelated sources)
-	// that would otherwise silently produce a rule with a broken delivery chain.
-	adj := make(map[uint][]uint, len(includedRoutes))
-	for _, r := range includedRoutes {
-		adj[r.SourceNodeID] = append(adj[r.SourceNodeID], r.TargetNodeID)
-	}
-	reachable := map[uint]bool{sorceTenant.TmsSourceNodeID: true}
-	queue := []uint{sorceTenant.TmsSourceNodeID}
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-		for _, next := range adj[curr] {
-			if !reachable[next] {
-				reachable[next] = true
-				queue = append(queue, next)
-			}
-		}
-	}
-	for i := range includedTenants {
-		t := &includedTenants[i]
-		if !reachable[t.TmsSourceNodeID] {
-			err = fmt.Errorf("tenant %q is not on the same delivery chain as the source tenant %q. Please select only tenants that are connected to the source through transport routes", t.Name, sorceTenant.Name)
-			return
-		}
-	}
-	return
-}
-
-// downstreamfromSource returns all downstream routes and nodes reachable from a source node (BFS).
-// It avoids cycles and duplicate routes/nodes.
-// NOTE: the source node itself is NOT included in the returned targetNodes.
-func downstreamfromSource(sourceNodeID uint, transportNodes []db.TransportNode, transportRoutes []db.TransportRoute) (targetRoutes []db.TransportRoute, targetNodes []db.TransportNode) {
-	if sourceNodeID == 0 || len(transportRoutes) == 0 {
-		return
-	}
-
-	// Build node lookup
-	nodeMap := make(map[uint]db.TransportNode, len(transportNodes))
-	for _, n := range transportNodes {
-		nodeMap[n.ID] = n
-	}
-
-	// Adjacency: sourceNodeID -> routes originating there
-	adj := make(map[uint][]db.TransportRoute)
-	for _, r := range transportRoutes {
-		adj[r.SourceNodeID] = append(adj[r.SourceNodeID], r)
-	}
-
-	if _, ok := nodeMap[sourceNodeID]; !ok {
-		return
-	}
-
-	visitedNodes := make(map[uint]bool)
-	visitedNodes[sourceNodeID] = true
-	visitedRoutes := make(map[uint]bool)
-
-	queue := []uint{sourceNodeID}
-
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-
-		for _, r := range adj[curr] {
-			// Skip duplicate route
-			if visitedRoutes[r.ID] {
-				continue
-			}
-			visitedRoutes[r.ID] = true
-			targetRoutes = append(targetRoutes, r)
-
-			// Enqueue target node if not seen
-			if visitedNodes[r.TargetNodeID] {
-				continue
-			}
-			if trNode, ok := nodeMap[r.TargetNodeID]; ok {
-				targetNodes = append(targetNodes, trNode)
-				visitedNodes[r.TargetNodeID] = true
-				queue = append(queue, r.TargetNodeID)
-			}
-		}
-	}
-
-	return
-}
-
 func (s *Service) GetDeliveryRuleWithAcc(drRuleID uint) (db.DeliveryRule, error) {
 	var rule db.DeliveryRule
 	if err := s.DB.
-		Preload("IncludedTenants").
-		Preload("ExcludedTenants").
+		Preload("Topology").
 		First(&rule, drRuleID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return rule, fmt.Errorf("delivery rule %d not found", drRuleID)
+			return rule, fmt.Errorf("%w: %d", ErrDeliveryRuleNotFound, drRuleID)
 		}
 		return rule, fmt.Errorf("failed to get delivery rule %d: %s", drRuleID, err)
 	}
 	return rule, nil
 }
 
-// generate route info for delivery rule. determine source tenant, TMS target routes and nodes
-func (s *Service) GenRouteForRule(ctx context.Context, ruleID uint) (err error) {
-	rule, err := s.GetDeliveryRuleWithAcc(ruleID)
-	if err != nil {
-		return
-	}
-	sourceTenant, targetRoutes, targetNodes, err := s.SourceAndRoute(ctx, rule.IncludedTenants)
-	if err != nil {
-		return
-	}
-	rule.TargetNodes, rule.TargetRoutes = targetNodes, targetRoutes
-	rule.SourceTenantID = sourceTenant.ID
-
-	if err := s.DB.Save(&rule).Error; err != nil {
-		return err
-	}
-
-	return
-}
-
 func (s *Service) DeleteTenantOps(drID uint, opIDs []uint) error {
 	if len(opIDs) == 0 {
 		return nil
 	}
-	errOps := make(map[uint]error)
 	for _, id := range opIDs {
 		if id == 0 {
 			return fmt.Errorf("invalid operation id: 0")
 		}
-		var op db.ArtifactTenantOperation
-		if err := s.DB.First(&op, id).Error; err != nil {
-			errOps[id] = fmt.Errorf("failed to find artifact tenant operation %d. Op may not exists: %s", id, err)
-		}
-		// check state before delete: allow PENDING and TR_FAILED (no TR created yet)
-		if op.RequestState != lifecycle.RequestPending && op.RequestState != lifecycle.RequestTrFailed {
-			errOps[id] = fmt.Errorf("cannot delete artifact tenant operation %d in state %s. Can disable delivery", id, op.RequestState)
-			continue
-		}
-		if err := s.DB.Delete(&db.ArtifactTenantOperation{}, id).Error; err != nil {
-			errOps[id] = fmt.Errorf("failed to delete artifact operation %d: %s", id, err)
-		}
 	}
-	if len(errOps) > 0 {
-		errMsg := "errors occurred during delete artifact tenant operations:\n"
-		for id, e := range errOps {
-			errMsg += fmt.Sprintf("\t operation %d: %s\n", id, e)
+
+	if err := s.DB.Transaction(func(tx *gorm.DB) error {
+		var dr db.DeliveryRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&dr, drID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: id %d", ErrDrNotFound, drID)
+			}
+			return fmt.Errorf("failed to load delivery request %d: %w", drID, err)
 		}
-		return errors.New(errMsg)
+		if err := checkDrMutable(&dr); err != nil {
+			return err
+		}
+		errOps := make(map[uint]error)
+		for _, id := range opIDs {
+			var op db.ArtifactTenantOperation
+			if err := tx.First(&op, id).Error; err != nil {
+				errOps[id] = fmt.Errorf("failed to find artifact tenant operation %d. Op may not exists: %s", id, err)
+				continue
+			}
+			if op.DeliveryRequestID != drID {
+				errOps[id] = fmt.Errorf("artifact tenant operation %d does not belong to delivery request %d", id, drID)
+				continue
+			}
+			// check state before delete: allow PENDING and TR_FAILED (no TR created yet)
+			if op.RequestState != lifecycle.RequestPending && op.RequestState != lifecycle.RequestTrFailed {
+				errOps[id] = fmt.Errorf("cannot delete artifact tenant operation %d in state %s. Can disable delivery", id, op.RequestState)
+				continue
+			}
+			if err := tx.Delete(&db.ArtifactTenantOperation{}, id).Error; err != nil {
+				errOps[id] = fmt.Errorf("failed to delete artifact operation %d: %s", id, err)
+			}
+		}
+		if len(errOps) > 0 {
+			errMsg := "errors occurred during delete artifact tenant operations:\n"
+			for id, e := range errOps {
+				errMsg += fmt.Sprintf("\t operation %d: %s\n", id, e)
+			}
+			return errors.New(errMsg)
+		}
+		return tx.Model(&db.DeliveryRequest{}).
+			Where("id = ?", drID).
+			Update("content_seq", gorm.Expr("content_seq + 1")).Error
+	}); err != nil {
+		return err
 	}
-	if drID != 0 {
-		s.NotifyDrUpdated(drID)
-	}
+	s.NotifyDrUpdated(drID)
 	return nil
 }
-
 
 func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.ArtifactTenantOperation, user string) ([]db.ArtifactTenantOperation, error) {
 	if len(ops) == 0 {
@@ -283,19 +155,25 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 	}
 	dr, err := s.QueryDrWithAssociations(drID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query delivery request %d: %s", drID, err)
+		return nil, fmt.Errorf("failed to query delivery request %d: %w", drID, err)
 	}
 	sourceTenant := dr.SourceTenant
 	rule, err := s.GetDeliveryRuleWithAcc(dr.DeliveryRuleID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get delivery rule %d: %s", dr.DeliveryRuleID, err)
+		return nil, fmt.Errorf("failed to get delivery rule %d: %w", dr.DeliveryRuleID, err)
 	}
 
+	resolvedTenants, err := s.ResolvedTopologyTenants(ctx, dr.ResolvedTopology, true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load resolved topology tenants for delivery request %d: %w", drID, err)
+	}
+
+	// Perform all network validation outside the DB transaction (P2 Decision 6).
 	errOps := make(map[int]error) // keyed by slice index; op.ID is 0 before DB insert
 	for i := range ops {
 		op := &ops[i]
 
-		if err := s.DeliveryRuleCheck(ctx, op, &rule); err != nil {
+		if err := s.DeliveryRuleCheck(ctx, op, &rule, resolvedTenants); err != nil {
 			errOps[i] = err
 			continue
 		}
@@ -328,8 +206,26 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 		}
 		return nil, errors.New(errMsg)
 	}
-	if err := s.DB.Create(&ops).Error; err != nil {
-		return nil, fmt.Errorf("failed to insert artifact tenant operations: %s", err)
+
+	if err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var locked db.DeliveryRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, drID).Error; err != nil {
+			return err
+		}
+		if err := checkDrMutable(&locked); err != nil {
+			return err
+		}
+		if err := tx.Create(&ops).Error; err != nil {
+			return fmt.Errorf("failed to insert artifact tenant operations: %w", err)
+		}
+		return tx.Model(&db.DeliveryRequest{}).
+			Where("id = ?", drID).
+			Updates(map[string]any{
+				"content_seq": gorm.Expr("content_seq + 1"),
+				"updated_by":  user,
+			}).Error
+	}); err != nil {
+		return nil, err
 	}
 
 	// Fire-and-forget TR generation for source-tenant ops without a pre-populated TR.
@@ -343,17 +239,17 @@ func (s *Service) InsertTenantOps(ctx context.Context, drID uint, ops []db.Artif
 	}
 	if len(newOpIDs) > 0 {
 		go func() {
-			s.GenerateTransportRequest(context.WithoutCancel(ctx), sourceTenant.ID, drID, newOpIDs)
+			s.GenerateTransportRequest(context.WithoutCancel(ctx), sourceTenant.Name, drID, newOpIDs)
 		}()
 	}
 
-	// Git sync all tenants (source + targets) for Code Compare readiness
+	// Git sync all resolved topology members (source + targets) for Code Compare readiness
 	for i := range ops {
 		if ops[i].TenantID != sourceTenant.ID {
 			continue // only source ops have the artifact info we need
 		}
 		op := ops[i]
-		for _, t := range rule.IncludedTenants {
+		for _, t := range resolvedTenants {
 			tenant := t
 			go func() {
 				if err := s.TriggerGitSync(context.WithoutCancel(ctx), op.ArtifactTechID, op.PackageID, op.ArtifactType, tenant.ID, &drID); err != nil {
@@ -384,22 +280,33 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 	}
 	dr, err := s.QueryDrWithAssociations(drID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query delivery request %d: %s", drID, err)
+		return nil, fmt.Errorf("failed to query delivery request %d: %w", drID, err)
 	}
 	sourceTenant := dr.SourceTenant
+
+	// Validate and run network checks outside the DB transaction (P2 Decision 6).
+	type preparedOp struct {
+		op    db.ArtifactTenantOperation
+		oldTR string
+	}
 	errOps := make(map[uint]error)
-	var result []db.ArtifactTenantOperation
+	prepared := make([]preparedOp, 0, len(updateItems))
 	for _, item := range updateItems {
 		var existingOp db.ArtifactTenantOperation
 		if err := s.DB.First(&existingOp, item.ID).Error; err != nil {
 			errOps[item.ID] = fmt.Errorf("failed to find artifact tenant operation %d: %s", item.ID, err)
 			continue
 		}
+		if existingOp.DeliveryRequestID != drID {
+			errOps[item.ID] = fmt.Errorf("artifact tenant operation %d does not belong to delivery request %d", item.ID, drID)
+			continue
+		}
 		if existingOp.RequestState != lifecycle.RequestPending {
 			errOps[item.ID] = fmt.Errorf("cannot update artifact tenant operation %d in state %s. Can only update pending operations", item.ID, existingOp.RequestState)
 			continue
 		}
-		if existingOp.TransportRequestNumber != item.TransportRequestNumber {
+		oldTR := existingOp.TransportRequestNumber
+		if oldTR != item.TransportRequestNumber {
 			// Only validate TR when the new value is non-empty (empty→non-empty or non-empty→different non-empty).
 			// Skip when new TR is empty (allows clearing TR or keeping it empty for auto-created ops).
 			if item.TransportRequestNumber != "" {
@@ -408,7 +315,7 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 				checkOp.TransportRequestNumber = item.TransportRequestNumber
 				if _, err := s.TrExist(context.Background(), &checkOp, &sourceTenant); err != nil {
 					errOps[item.ID] = fmt.Errorf("transport request check failed for artifact %s, new %s, old: %s: %s",
-						existingOp.ArtifactTechID, item.TransportRequestNumber, existingOp.TransportRequestNumber, err)
+						existingOp.ArtifactTechID, item.TransportRequestNumber, oldTR, err)
 					continue
 				}
 			}
@@ -421,11 +328,7 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 		} else {
 			existingOp.DeployState = lifecycle.DeployNotStarted
 		}
-		if err := s.DB.Save(&existingOp).Error; err != nil {
-			errOps[item.ID] = fmt.Errorf("failed to update artifact tenant operation %d: %s", item.ID, err)
-			continue
-		}
-		result = append(result, existingOp)
+		prepared = append(prepared, preparedOp{op: existingOp, oldTR: oldTR})
 	}
 	if len(errOps) > 0 {
 		errMsg := "errors occurred during update artifact tenant operations:\n"
@@ -434,7 +337,50 @@ func (s *Service) UpdateTenantOps(drID uint, updateItems []OpUpdateItem, user st
 		}
 		return nil, errors.New(errMsg)
 	}
+
+	if err := s.DB.Transaction(func(tx *gorm.DB) error {
+		var locked db.DeliveryRequest
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, drID).Error; err != nil {
+			return err
+		}
+		if err := checkDrMutable(&locked); err != nil {
+			return err
+		}
+		for i := range prepared {
+			p := &prepared[i]
+			cols := map[string]any{
+				"skip_deploy":  p.op.SkipDeploy,
+				"deploy_state": p.op.DeployState,
+				"updated_by":   user,
+			}
+			q := tx.Model(&db.ArtifactTenantOperation{}).
+				Where("id = ? AND request_state = ?", p.op.ID, lifecycle.RequestPending)
+			if p.op.TransportRequestNumber != p.oldTR {
+				cols["transport_request_number"] = p.op.TransportRequestNumber
+				q = q.Where("transport_request_number = ?", p.oldTR)
+			}
+			res := q.Updates(cols)
+			if res.Error != nil {
+				return fmt.Errorf("failed to update artifact tenant operation %d: %w", p.op.ID, res.Error)
+			}
+			if res.RowsAffected == 0 {
+				return fmt.Errorf("%w: artifact tenant operation %d was deleted or changed concurrently", ErrContentChanged, p.op.ID)
+			}
+		}
+		return tx.Model(&db.DeliveryRequest{}).
+			Where("id = ?", drID).
+			Updates(map[string]any{
+				"content_seq": gorm.Expr("content_seq + 1"),
+				"updated_by":  user,
+			}).Error
+	}); err != nil {
+		return nil, err
+	}
 	s.NotifyDrUpdated(drID)
+	result := make([]db.ArtifactTenantOperation, len(prepared))
+	for i := range prepared {
+		result[i] = prepared[i].op
+	}
 	return result, nil
 }
 

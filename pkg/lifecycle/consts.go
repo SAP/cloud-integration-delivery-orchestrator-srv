@@ -101,16 +101,15 @@ const (
 	// changed via UpsertCpiTenant.
 	TenantConfigured TenantLifecycleState = "configured"
 
-	// TenantNotReady means the most recent inspection found at least one
-	// blocking prerequisite.  The BlockingReason field explains what.
-	TenantNotReady TenantLifecycleState = "not_ready"
-
-	// TenantReadying means a bootstrap apply or retry job is actively running.
+	// TenantReadying means a bootstrap apply job is actively running (mutual exclusion lock).
 	TenantReadying TenantLifecycleState = "readying"
 
-	// TenantReady means all local prerequisites are satisfied AND the TMS source
-	// node is registered in the central TMS context.  This is equivalent to
-	// "Transport Ready" — the Generate TRs flow is unblocked.
+	// TenantReady means all base bootstrap prerequisites are satisfied: the PIR
+	// API service instance, service key, and provider-side destination are in place.
+	// This is equivalent to "Onboarded" — the tenant can use Version Compare,
+	// BPMN Diff, deploy, and other PIR-dependent capabilities.
+	//
+	// TMS readiness is tracked separately by TmsExtensionState (TmsState field).
 	TenantReady TenantLifecycleState = "ready"
 )
 
@@ -118,10 +117,7 @@ const (
 type BootstrapJobType string
 
 const (
-	JobTypePreview  BootstrapJobType = "preview"  // read-only inspection; no side effects
-	JobTypeApply    BootstrapJobType = "apply"    // creates all missing prerequisites
-	JobTypeRetry    BootstrapJobType = "retry"    // resumes apply from the last failed step
-	JobTypeValidate BootstrapJobType = "validate" // re-checks readiness after manual operator action
+	JobTypeApply BootstrapJobType = "apply" // creates all missing prerequisites
 )
 
 // BootstrapJobState is the execution state of a TenantBootstrapJob.
@@ -136,17 +132,10 @@ const (
 	// before the job can continue via a validate or retry call.
 	JobWaitingUserAction BootstrapJobState = "waiting_user_action"
 
-	// JobPartiallyApplied means some steps succeeded before a failure occurred.
-	// Partial state may exist in the target subaccount; retry is safe because all
-	// steps are idempotent (create-or-reuse semantics).
-	JobPartiallyApplied BootstrapJobState = "partially_applied"
-
-	// JobFailed is a terminal failure state.  See FailureType and CurrentStep for
-	// diagnosis.
+	// JobFailed is a terminal failure state.
 	JobFailed BootstrapJobState = "failed"
 
 	// JobFinished means all required steps completed successfully.
-	// The owning CpiTenant.LifecycleState transitions to TenantReady.
 	JobFinished BootstrapJobState = "finished"
 )
 
@@ -181,7 +170,53 @@ const (
 	PrereqMissing     PrerequisiteStatus = "missing"     // resource does not exist yet
 	PrereqReady       PrerequisiteStatus = "ready"       // resource exists and is correctly configured
 	PrereqFailed      PrerequisiteStatus = "failed"      // resource exists but is in an error state
-	PrereqRegistering PrerequisiteStatus = "registering" // TMS Node: technically confirmed, awaiting operator Route configuration
+	PrereqRegistering PrerequisiteStatus = "registering" // Deprecated: superseded by TmsExtensionState.
+)
+
+// ── RFC 032 P0: TMS Extension State ─────────────────────────────────────────
+
+// TmsExtensionState is the authoritative readiness state of the TMS extension
+// for a CpiTenant.  It tracks whether the tenant has completed the TMS-specific
+// bootstrap steps (CAS instances, subscriber destinations, TMS node binding)
+// needed to participate in TMS-mode delivery.
+//
+// Only the TMS extension lifecycle (transitionTmsWithTx) may write this field.
+type TmsExtensionState string
+
+const (
+	TmsNotStarted    TmsExtensionState = "not_started"    // TMS extension has not been started for this tenant
+	TmsNodeConfirmed TmsExtensionState = "node_confirmed" // node selected, ready for Apply
+	TmsBootstrapping TmsExtensionState = "bootstrapping"  // TMS extension bootstrap job is running (mutual exclusion lock)
+	TmsBootstrapped  TmsExtensionState = "bootstrapped"   // all TMS prerequisites satisfied
+)
+
+// TMS extension blocking/invalidation reason codes.
+const (
+	TmsReasonBaseNotReady            = "BASE_NOT_READY"
+	TmsReasonCentralTmsNotConfigured = "CENTRAL_TMS_NOT_CONFIGURED"
+	TmsReasonCentralTmsNotLoaded     = "CENTRAL_TMS_NOT_LOADED"
+	TmsReasonNodeChanged             = "TMS_NODE_CHANGED"
+	TmsReasonPirKeyChanged           = "PIR_KEY_CHANGED"
+	TmsReasonCentralTmsChanged       = "CENTRAL_TMS_CHANGED"
+)
+
+// Shared blocking/invalidation reason codes (used by both BASE and TMS layers).
+const (
+	ReasonBootstrapInterrupted = "BOOTSTRAP_INTERRUPTED"
+	ReasonOperatorReset        = "OPERATOR_RESET"
+	ReasonInspectFailed        = "INSPECT_FAILED"
+	ReasonPermissionBlocked    = "PERMISSION_BLOCKED"
+	ReasonWaitingUserAction    = "WAITING_USER_ACTION"
+	ReasonApplyStartFailed     = "APPLY_START_FAILED"
+)
+
+// BootstrapLayer distinguishes tenant bootstrap (BASE) from TMS extension
+// bootstrap (TMS) in TenantBootstrapJob records.
+type BootstrapLayer string
+
+const (
+	LayerBase BootstrapLayer = "BASE"
+	LayerTMS  BootstrapLayer = "TMS"
 )
 
 // DeriveImport maps TMS transport node state to our ImportState.

@@ -134,6 +134,12 @@ func (s *Service) SyncDeliveryStatus(ctx context.Context, deliveryRequestID uint
 	if dr.AggregateStatus == lifecycle.AggCanceled {
 		return fmt.Errorf("delivery request %d is already canceled", deliveryRequestID)
 	}
+	if dr.ResolvedTopology == nil {
+		return fmt.Errorf("delivery request %d has no resolved topology", deliveryRequestID)
+	}
+	if dr.ResolvedTopology.TransportMode != db.TransportModeTMS {
+		return fmt.Errorf("delivery request %d uses transport mode %s, which is not supported by TMS sync", deliveryRequestID, dr.ResolvedTopology.TransportMode)
+	}
 
 	// sync import/deploy state after approval
 	if conditions := s.syncImportState(ctx, deliveryRequestID, user); len(conditions) != 0 {
@@ -170,7 +176,7 @@ func (s *Service) syncDeployState(ctx context.Context, deliveryRequestID uint, u
 		if op.DeployState != lifecycle.DeployInProgress {
 			continue
 		}
-		cpiCli, err := s.CPI(ctx, op.Tenant.PirApiDestinationName)
+		cpiCli, err := s.CPI.Get(ctx, op.Tenant.ID)
 		if err != nil {
 			conditions = append(conditions, db.Condition{
 				DeliveryRequestID:         deliveryRequestID,
@@ -296,18 +302,34 @@ func (s *Service) syncImportState(ctx context.Context, deliveryRequestID uint, u
 		}
 	}
 
-	// Build a set of target node IDs from delivery rule.
-	// Only create/update operations for nodes included in the delivery rule.
-	ruleTargetNodeIDs := make(map[uint]bool)
-	for _, node := range dr.DeliveryRule.TargetNodes {
-		ruleTargetNodeIDs[node.ID] = true
+	// Build a set of target TMS node IDs from the DR's resolved topology non-source
+	// members' current tenant bindings (RFC 032 P2 Decision 8; replaced by
+	// observational sync in P3).
+	targetTenants, err := s.ResolvedTopologyTenants(ctx, dr.ResolvedTopology, false)
+	if err != nil {
+		return []db.Condition{{
+			DeliveryRequestID: deliveryRequestID,
+			State:             lifecycle.CondError,
+			Message:           fmt.Sprintf("failed to load target tenants for delivery request %d: %s", deliveryRequestID, err.Error()),
+		}}
+	}
+	ruleTargetNodeIDs := make(map[uint]bool, len(targetTenants))
+	for _, t := range targetTenants {
+		if t.TmsSourceNodeID == 0 {
+			return []db.Condition{{
+				DeliveryRequestID: deliveryRequestID,
+				State:             lifecycle.CondError,
+				Message:           fmt.Sprintf("target tenant %q (#%d) has no TMS node bound", t.Name, t.ID),
+			}}
+		}
+		ruleTargetNodeIDs[t.TmsSourceNodeID] = true
 	}
 
 	trNodeStatus := make(map[string]map[uint]tms.TrNodeStatus)          // tr number status in all nodes. trNumber - map[nodeID]status
 	tenantToOps := make(map[uint]map[string]db.ArtifactTenantOperation) // arTenantOp record in each node. cpi tenant ID - map[trNumber]ArtifactTenantOperation
 	conditions := make([]db.Condition, 0)
 
-	tmsClient, err := s.TmsSvc(ctx)
+	tmsClient, _, err := s.TMS.Get(ctx)
 	if err != nil {
 		return []db.Condition{{
 			DeliveryRequestID: deliveryRequestID,
