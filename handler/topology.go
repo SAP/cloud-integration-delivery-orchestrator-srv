@@ -199,7 +199,7 @@ func (h *Handler) UpdateTopology(ctx *gin.Context) {
 	res, err := h.svc.UpdateTopology(ctx.Request.Context(), name, opts, def, service.UserID(ctx))
 	res.Warnings = append(decodeWarnings, res.Warnings...)
 	if err != nil {
-		if len(res.Violations) > 0 || res.Resource != nil {
+		if len(res.Violations) > 0 {
 			FailErr(ctx, errcode.WithDetails(err, res))
 		} else {
 			FailErr(ctx, err)

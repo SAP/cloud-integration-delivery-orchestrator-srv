@@ -3,6 +3,8 @@
 // frontend error classifier (RFC 019).
 package errcode
 
+import "errors"
+
 const (
 	InvalidInput        = "INVALID_INPUT"
 	UpstreamUnavailable = "GATEWAY_UNAVAILABLE"
@@ -91,31 +93,17 @@ func (e *detailedError) APIStatus() Status { return e.status }
 
 // WithDetails wraps an APIError with structured Details (e.g. a dry-run preview
 // payload) while preserving errors.Is matching on the wrapped sentinel.
+// Unclassified non-APIError values are returned unchanged so 500 infrastructure
+// errors are never silently downgraded to 400 KindInvalid.
 func WithDetails(err error, details any) error {
-	var apiErr APIError
 	if err == nil {
 		return nil
 	}
-	var st Status
-	if asAPIError(err, &apiErr) {
-		st = apiErr.APIStatus()
+	var apiErr APIError
+	if !errors.As(err, &apiErr) {
+		return err
 	}
+	st := apiErr.APIStatus()
 	st.Details = details
 	return &detailedError{err: err, status: st}
-}
-
-func asAPIError(err error, target *APIError) bool {
-	for err != nil {
-		if ae, ok := err.(APIError); ok {
-			*target = ae
-			return true
-		}
-		type unwrapper interface{ Unwrap() error }
-		u, ok := err.(unwrapper)
-		if !ok {
-			return false
-		}
-		err = u.Unwrap()
-	}
-	return false
 }
